@@ -439,7 +439,14 @@ def push_data(data_dir: Path, jsonl_path: Path, heartbeat_path: Path) -> bool:
     if diff.returncode != 1:
         print(f"GIT_DIFF_ERROR rc={diff.returncode} detail={diff.stderr.strip()}", flush=True)
         return False
-    commit = git_run(data_dir, ["commit", "-m", "collector: append market snapshots"])
+    commit = git_run(
+        data_dir,
+        [
+            "-c", "user.name=github-actions[bot]",
+            "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            "commit", "-m", "collector: append market snapshots",
+        ],
+    )
     if commit.returncode != 0:
         print(f"GIT_COMMIT_ERROR rc={commit.returncode} detail={commit.stderr.strip()}", flush=True)
         return False
@@ -585,25 +592,28 @@ def collect_loop(data_dir: Path) -> int:
                         raise CollectorError("CHECKSUM_DATE_MISMATCH")
                 raw_runs = checksum.get("runs")
                 raw_race_count = len(raw_runs) if isinstance(raw_runs, (dict, list)) else 0
-                runs = parse_runs(checksum)
-                race_count = len(runs)
-                if raw_race_count > 0 and race_count == 0:
+                all_runs = parse_runs(checksum)
+                if raw_race_count > 0 and not all_runs:
                     raise CollectorError("CHECKSUM_RUNS_UNPARSEABLE")
+                runs = [entry for entry in all_runs if entry[0][0] in HIPODROMES]
+                race_count = len(runs)
                 print(
                     f"CHECKSUM TR={datetime.now(TZ).isoformat(timespec='seconds')} "
-                    f"HTTP={checksum_status} RACES={raw_race_count} PARSED={race_count}",
+                    f"HTTP={checksum_status} RACES={raw_race_count} PARSED={len(all_runs)} "
+                    f"TR_TRACKED={race_count}",
                     flush=True,
                 )
                 if raw_race_count == 0:
                     print(
                         f"SUMMARY TR={datetime.now(TZ).isoformat(timespec='seconds')} "
-                        f"TOTAL_RACES=0 NEXT=YOK NEXT_MIN=YOK WRITTEN_THIS_CYCLE=0",
+                        f"TOTAL_RACES=0 TR_TRACKED=0 NEXT=YOK NEXT_MIN=YOK WRITTEN_THIS_CYCLE=0",
                         flush=True,
                     )
                     heartbeat.update(
                         updated_at_tr=datetime.now(TZ).isoformat(),
                         cycles=cycle_no,
                         race_count=0,
+                        tracked_race_count=0,
                         next_race=None,
                         next_minutes=None,
                         written_buckets=written_total,
@@ -614,6 +624,36 @@ def collect_loop(data_dir: Path) -> int:
                     break
 
                 market_keys = {race_key for race_key, _, _ in runs}
+                if not market_keys:
+                    heartbeat.update(
+                        updated_at_tr=datetime.now(TZ).isoformat(),
+                        cycles=cycle_no,
+                        status="NO_SUPPORTED_TURKISH_RACES",
+                        race_count=raw_race_count,
+                        tracked_race_count=0,
+                        next_race=None,
+                        next_minutes=None,
+                        written_buckets=written_total,
+                        last_cycle_written=0,
+                    )
+                    write_heartbeat(heartbeat_path, heartbeat)
+                    print(
+                        f"SUMMARY TR={datetime.now(TZ).isoformat(timespec='seconds')} "
+                        f"TOTAL_RACES={raw_race_count} TR_TRACKED=0 NEXT=YOK "
+                        f"NEXT_MIN=YOK WRITTEN_THIS_CYCLE=0",
+                        flush=True,
+                    )
+                    elapsed = time.monotonic() - started
+                    if elapsed >= MAX_RUNTIME_SECONDS:
+                        end_reason = "MAX_RUNTIME_345M"
+                        break
+                    if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
+                        if not push_data(data_dir, jsonl_path, heartbeat_path):
+                            raise CollectorError("GIT_PUSH_FAILED")
+                        last_push = time.monotonic()
+                    wait = max(0.0, POLL_SECONDS - (time.monotonic() - cycle_start))
+                    time.sleep(wait)
+                    continue
                 if not schedules or not all(key in schedules for key in market_keys):
                     schedules.update(load_program_for_keys(program_base, target, market_keys))
 
@@ -724,7 +764,8 @@ def collect_loop(data_dir: Path) -> int:
                 write_heartbeat(heartbeat_path, heartbeat)
                 print(
                     f"SUMMARY TR={datetime.now(TZ).isoformat(timespec='seconds')} "
-                    f"TOTAL_RACES={race_count} NEXT={next_name or 'YOK'} "
+                    f"TOTAL_RACES={raw_race_count} TR_TRACKED={race_count} "
+                    f"NEXT={next_name or 'YOK'} "
                     f"NEXT_MIN={next_minutes if next_minutes is not None else 'YOK'} "
                     f"WRITTEN_THIS_CYCLE={loop_written}",
                     flush=True,
