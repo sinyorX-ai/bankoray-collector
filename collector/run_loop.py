@@ -23,6 +23,8 @@ from urllib.request import Request, urlopen
 from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
+from daily_report import append_result_observation, explicit_result_urls, regenerate_report
+
 TZ = ZoneInfo("Europe/Istanbul")
 USER_AGENT = "BANKORAY-GHA-Collector/1.0 (automated race-market data collection)"
 VERSION = "gha-jsonl-v2"
@@ -491,10 +493,14 @@ def git_run(data_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]
     )
 
 
-def push_data(data_dir: Path, jsonl_path: Path, heartbeat_path: Path) -> bool:
+def push_data(data_dir: Path, jsonl_path: Path, heartbeat_path: Path, result_path: Path,
+              target: date, schedules: dict) -> bool:
+    report_path = regenerate_report(data_dir, target, schedules, result_path)
     rel_jsonl = jsonl_path.relative_to(data_dir).as_posix()
     rel_heartbeat = heartbeat_path.relative_to(data_dir).as_posix()
-    added = git_run(data_dir, ["add", "--all", "--", rel_jsonl, rel_heartbeat])
+    rel_result = result_path.relative_to(data_dir).as_posix()
+    rel_report = report_path.relative_to(data_dir).as_posix()
+    added = git_run(data_dir, ["add", "--all", "--", rel_jsonl, rel_heartbeat, rel_result, rel_report])
     if added.returncode != 0:
         print(f"GIT_ADD_ERROR rc={added.returncode} detail={added.stderr.strip()}", flush=True)
         return False
@@ -600,6 +606,7 @@ def collect_loop(data_dir: Path) -> int:
 
     target = datetime.now(TZ).date()
     jsonl_path, heartbeat_path = date_paths(data_dir, target)
+    result_path = jsonl_path.with_name(f"{target:%d}_sonuc.jsonl")
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     jsonl_path.touch(exist_ok=True)
     seen = existing_keys(jsonl_path, target)
@@ -611,6 +618,10 @@ def collect_loop(data_dir: Path) -> int:
     schedules: dict[tuple[str, int], dict] = {}
     logged_skips: set[tuple[tuple[str, int], str, str]] = set()
     last_program_probe = 0.0
+    probe_keys = {(track, 0) for track in HIPODROMES}
+    schedules.update(load_program_for_keys(program_base, target, probe_keys))
+    last_program_probe = time.monotonic()
+    print(f"PROGRAM TR={datetime.now(TZ).isoformat(timespec='seconds')} OFFICIAL_RACES={len(schedules)}", flush=True)
     heartbeat = {
         "source": "GHA_COLLECTOR",
         "date": target.isoformat(),
@@ -692,12 +703,33 @@ def collect_loop(data_dir: Path) -> int:
                       f"NEXT_MIN={next_min if next_min is not None else 'YOK'} "
                       f"WAIT_SECONDS={int(delay)} REASON={wait_reason}", flush=True)
                 if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
-                    if not push_data(data_dir, jsonl_path, heartbeat_path):
+                    if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
                         raise CollectorError("GIT_PUSH_FAILED")
                     last_push = time.monotonic()
                 time.sleep(delay)
                 continue
             else:
+                if "sonuclar" in checksum:
+                    result_payload = checksum.get("sonuclar")
+                    added_result = append_result_observation(result_path, target, result_payload)
+                    if added_result:
+                        print(f"RESULT TR={datetime.now(TZ).isoformat(timespec='seconds')} "
+                              "status=FORMAT_UNVERIFIED source=checksum.sonuclar", flush=True)
+                    allowed_hosts = {urlparse(base).netloc.lower() for base in
+                                     (checksum_base, cdn_base, program_base)}
+                    for result_url in explicit_result_urls(result_payload):
+                        parsed_result_url = urlparse(result_url)
+                        if parsed_result_url.netloc.lower() not in allowed_hosts:
+                            print("RESULT_LINK_SKIP reason=HOST_NOT_ALLOWLISTED", flush=True)
+                            continue
+                        ensure_robots_allowed(f"{parsed_result_url.scheme}://{parsed_result_url.netloc}")
+                        result_status, result_body, _ = get_bytes(result_url)
+                        if result_status == 200:
+                            try:
+                                linked_payload = json.loads(result_body.decode("utf-8-sig"))
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                linked_payload = result_body.decode("utf-8", errors="replace")
+                            append_result_observation(result_path, target, linked_payload, result_url)
                 validate_date = checksum.get("date")
                 if validate_date:
                     parsed_date = parse_date(str(validate_date))
@@ -755,7 +787,7 @@ def collect_loop(data_dir: Path) -> int:
                           f"NEXT_MIN={next_min if next_min is not None else 'YOK'} "
                           f"WAIT_SECONDS={int(delay)} REASON={wait_reason}", flush=True)
                     if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
-                        if not push_data(data_dir, jsonl_path, heartbeat_path):
+                        if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
                             raise CollectorError("GIT_PUSH_FAILED")
                         last_push = time.monotonic()
                     time.sleep(delay)
@@ -786,7 +818,7 @@ def collect_loop(data_dir: Path) -> int:
                         end_reason = "MAX_RUNTIME_340M"
                         break
                     if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
-                        if not push_data(data_dir, jsonl_path, heartbeat_path):
+                        if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
                             raise CollectorError("GIT_PUSH_FAILED")
                         last_push = time.monotonic()
                     wait = max(0.0, POLL_SECONDS - (time.monotonic() - cycle_start))
@@ -820,7 +852,7 @@ def collect_loop(data_dir: Path) -> int:
                               f"NEXT={first_key[0]}-{first_key[1]} NEXT_MIN={round(until/60,2)} "
                               f"WAIT_SECONDS={int(delay)} REASON=FIRST_RACE_OVER_40M", flush=True)
                         if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
-                            if not push_data(data_dir, jsonl_path, heartbeat_path):
+                            if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
                                 raise CollectorError("GIT_PUSH_FAILED")
                             last_push = time.monotonic()
                         time.sleep(delay)
@@ -972,7 +1004,7 @@ def collect_loop(data_dir: Path) -> int:
                 end_reason = "MAX_RUNTIME_340M"
                 break
             if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
-                if not push_data(data_dir, jsonl_path, heartbeat_path):
+                if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
                     raise CollectorError("GIT_PUSH_FAILED")
                 last_push = time.monotonic()
             wait = max(0.0, POLL_SECONDS - (time.monotonic() - cycle_start))
@@ -990,7 +1022,7 @@ def collect_loop(data_dir: Path) -> int:
             end_reason=end_reason,
         )
         write_heartbeat(heartbeat_path, heartbeat)
-        final_push_ok = push_data(data_dir, jsonl_path, heartbeat_path)
+        final_push_ok = push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules)
         if not final_push_ok and end_reason in {"RUNS_EMPTY", "LAST_RACE_STARTED", "MAX_RUNTIME_340M"}:
             end_reason = "GIT_PUSH_FAILED"
         print(
