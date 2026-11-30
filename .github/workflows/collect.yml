@@ -1,12 +1,26 @@
 name: tjk-muhtemel-collector
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.chain_date != '' && format('tjk-muhtemel-collector [chain:{0}:{1}]', inputs.chain_date, inputs.chain_depth) || 'tjk-muhtemel-collector' }}
 
 on:
   schedule:
-    - cron: "0 6 * * *"
+    - cron: "30 8 * * *"
+    - cron: "30 14 * * *"
   workflow_dispatch:
+    inputs:
+      chain_date:
+        description: "Internal collector chain date"
+        required: false
+        type: string
+        default: ""
+      chain_depth:
+        description: "Internal collector chain link number"
+        required: false
+        type: number
+        default: 0
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: bankoray-market-collector
@@ -57,4 +71,6 @@ jobs:
           PROGRAM_CSV_BASE_URL: ${{ vars.PROGRAM_CSV_BASE_URL }}
           MARKET_CHECKSUM_BASE_URL: ${{ vars.MARKET_CHECKSUM_BASE_URL }}
           MARKET_CDN_BASE_URL: ${{ vars.MARKET_CDN_BASE_URL }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python -X utf8 collector/run_loop.py --data-dir data
