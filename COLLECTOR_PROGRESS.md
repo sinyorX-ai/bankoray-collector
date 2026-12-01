@@ -46,3 +46,11 @@ ADIM 7 importer `--dry-run` henüz çalıştırılmadı.
 - Kaynak URL değişkenleri yalnızca medya-cdn.tjk.org, vhs-medya.tjk.org ve vhs-medya-cdn.tjk.org host'larına izin verecek biçimde sınırlandı. Gerçek repo variables host'ları bu üç izinli host ile eşleşti.
 - #46627413067 hâlâ in_progress (15:57:51 TR kontrolü); iptal edilmedi. Bugünkü yeni kodlu K5-K9 canlı çalışma bu nedenle başlamadı ve tamamlanmış gibi raporlanmayacak.
 - Push sonrası ayrı ntfy-test workflow'u hemen dispatch edilecek; telefona gönderilen test mesajının Actions HTTP sonucu ve TR gönderim zamanı ayrıca kaydedilecek. İlk gerçek yarış sinyali henüz yok; sonraki uygun üretim çalışmasıyla oluşacak.
+
+## 2026-12-01 15:59 TR — Push ve telefon test bildirimi
+
+- Collector değişiklikleri commit edildi ve main'e push edildi: `45d32b3ed1eafaac4b252f050c90a01b63a5f133`.
+- ntfy test workflow run: https://github.com/sinyorX-ai/bankoray-collector/actions/runs/46651619750 — success; log kanıtı `NTFY_HTTP=200`.
+- İstek metni tam olarak `Bankoray test`; POST tamamlanma zamanı 2026-12-01 15:59:13 TR. Bu, ntfy servisinin kabul kanıtıdır; telefonda kullanıcı tarafından teslim alındığı teyit edilmedi.
+- İlk gerçek yarış sinyali bildirimi: henüz yok / NO_DATA. #46627413067 15:59 TR kontrolünde hâlâ in_progress olduğundan aynı concurrency grubunda yeni kodlu koleksiyon bugün K5-K9 penceresine yetiştirilemez. Çalışan iş iptal edilmedi, ikinci collector dispatch'i kuyruğa eklenmedi.
+- KAGIT_TAKIP.md veri raporu ilk yeni collector push'unda bankoray-data'ya üretilecek; henüz dosya oluşturulmadı. Hedef bağlantı: https://github.com/sinyorX-ai/bankoray-data/blob/main/rapor/KAGIT_TAKIP.md
