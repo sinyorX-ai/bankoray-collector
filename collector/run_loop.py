@@ -24,6 +24,7 @@ from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
 from daily_report import append_result_observation, explicit_result_urls, regenerate_report
+import live_analysis
 
 TZ = ZoneInfo("Europe/Istanbul")
 USER_AGENT = "BANKORAY-GHA-Collector/1.0 (automated race-market data collection)"
@@ -76,6 +77,10 @@ def required_base(name: str) -> str:
     parsed = urlparse(raw)
     if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
         raise CollectorError(f"CONFIG_INVALID:{name}")
+    if (parsed.hostname or "").lower() not in {
+        "medya-cdn.tjk.org", "vhs-medya.tjk.org", "vhs-medya-cdn.tjk.org"
+    }:
+        raise CollectorError(f"SOURCE_HOST_NOT_ALLOWED:{name}")
     return raw.rstrip("/")
 
 
@@ -255,6 +260,7 @@ def parse_program_csv(body: bytes, expected_date: str) -> tuple[str | None, dict
         return None, {}
     track_key = normalize(first[0])
     races: dict[tuple[str, int], dict] = {}
+    starts: list[tuple[str, int]] = []
     race_no: int | None = None
     post_time: str | None = None
     headers: list[str] | None = None
@@ -268,6 +274,12 @@ def parse_program_csv(body: bytes, expected_date: str) -> tuple[str | None, dict
             headers = None
             continue
         cells = next(csv.reader([raw_line], delimiter=";"))
+        normalized_cells = [normalize(cell) for cell in cells]
+        if race_no is not None:
+            for cell in normalized_cells:
+                marker = re.search(r"([12])\.\s*6'?LI GANYAN\s*BU KOSUDAN BASLAR", cell)
+                if marker:
+                    starts.append((f"{marker.group(1)}.6LI", race_no))
         if cells and normalize(cells[0]).replace(" ", "") in {"ATNO", "NO"} and any(
             "AT ISMI" in normalize(cell) for cell in cells[1:]
         ):
@@ -279,15 +291,29 @@ def parse_program_csv(body: bytes, expected_date: str) -> tuple[str | None, dict
         at_no_raw = row[0].strip() if row else ""
         if not at_no_raw.isdigit():
             continue
+        at_no = int(at_no_raw)
         key = (track_key, race_no)
-        record = races.setdefault(
-            key,
-            {"track_key": track_key, "race_no": race_no, "post_time": post_time, "at_nos": set()},
-        )
+        record = races.setdefault(key, {
+            "track_key": track_key, "race_no": race_no, "post_time": post_time,
+            "at_nos": set(), "runners": {}, "sixli_groups": [],
+        })
         if record["post_time"] != post_time:
             raise CollectorError("PROGRAM_TIME_CONFLICT")
-        record["at_nos"].add(int(at_no_raw))
+        name = row[1].strip() if len(row) > 1 else ""
+        agf = live_analysis.parse_agf_percent(row[10] if len(row) > 10 else None)
+        record["at_nos"].add(at_no)
+        record["runners"][at_no] = {
+            "name": name, "agf_pct": agf,
+            "withdrawn": bool(re.search(r"\(\s*K\s*\)|KOSMAZ", normalize(name))),
+        }
+    for group, start_race in starts:
+        for race in range(start_race, start_race + 6):
+            record = races.get((track_key, race))
+            if record:
+                record["sixli_groups"].append(group)
+                record["sixli_first_leg"] = race == start_race
     return track_key, races
+
 
 
 def parse_race_key(raw: str) -> tuple[str, int] | None:
@@ -526,11 +552,17 @@ def git_run(data_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]
 def push_data(data_dir: Path, jsonl_path: Path, heartbeat_path: Path, result_path: Path,
               target: date, schedules: dict) -> bool:
     report_path = regenerate_report(data_dir, target, schedules, result_path)
+    signal_path = data_dir / "signals" / f"{target.isoformat()}.jsonl"
+    paper_path = data_dir / "rapor" / "KAGIT_TAKIP.md"
+    live_analysis.render_paper_report(signal_path, paper_path, target, schedules)
     rel_jsonl = jsonl_path.relative_to(data_dir).as_posix()
     rel_heartbeat = heartbeat_path.relative_to(data_dir).as_posix()
     rel_result = result_path.relative_to(data_dir).as_posix()
     rel_report = report_path.relative_to(data_dir).as_posix()
-    added = git_run(data_dir, ["add", "--all", "--", rel_jsonl, rel_heartbeat, rel_result, rel_report])
+    rel_signal = signal_path.relative_to(data_dir).as_posix()
+    rel_paper = paper_path.relative_to(data_dir).as_posix()
+    added = git_run(data_dir, ["add", "--all", "--", rel_jsonl, rel_heartbeat, rel_result,
+                               rel_report, rel_signal, rel_paper])
     if added.returncode != 0:
         print(f"GIT_ADD_ERROR rc={added.returncode} detail={added.stderr.strip()}", flush=True)
         return False
@@ -640,6 +672,23 @@ def collect_loop(data_dir: Path) -> int:
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     jsonl_path.touch(exist_ok=True)
     seen = existing_keys(jsonl_path, target)
+    signal_path = data_dir / "signals" / f"{target.isoformat()}.jsonl"
+    paper_path = data_dir / "rapor" / "KAGIT_TAKIP.md"
+    signal_path.parent.mkdir(parents=True, exist_ok=True)
+    signal_path.touch(exist_ok=True)
+    signal_rows = live_analysis.read_jsonl(signal_path)
+    frozen_groups = {(r.get("hipodrom_key"), r.get("group")) for r in signal_rows if r.get("kind") == "AGF_FREEZE"}
+    sent_notifications = {r.get("event_key") for r in signal_rows if r.get("kind") == "NOTIFICATION_SENT"}
+    paper_signal_keys = {r.get("event_key") for r in signal_rows if r.get("kind") == "PAPER_SIGNAL"}
+    previous_odds = {}
+    for saved in signal_rows:
+        if saved.get("kind") == "MARKET_SAMPLE" and isinstance(saved.get("odds"), dict):
+            try:
+                previous_odds[(saved["hipodrom_key"], int(saved["kosu_no"]))] = {
+                    int(k): float(v) for k, v in saved["odds"].items() if v is not None
+                }
+            except (TypeError, ValueError, KeyError):
+                pass
     started = time.monotonic()
     last_push = started
     written_total = 0
@@ -650,6 +699,15 @@ def collect_loop(data_dir: Path) -> int:
     last_program_probe = 0.0
     probe_keys = {(track, 0) for track in HIPODROMES}
     schedules.update(load_program_for_keys(program_base, target, probe_keys))
+    frozen_snapshots = {}
+    for saved in signal_rows:
+        if saved.get("kind") == "AGF_FREEZE":
+            frozen_snapshots[(saved.get("hipodrom_key"), saved.get("group"))] = saved.get("races", {})
+    for (track, race_no), item in schedules.items():
+        for group in item.get("sixli_groups", []):
+            frozen = frozen_snapshots.get((track, group), {}).get(str(race_no))
+            if frozen is not None:
+                item["frozen_agf"] = frozen
     last_program_probe = time.monotonic()
     print(f"PROGRAM TR={datetime.now(TZ).isoformat(timespec='seconds')} OFFICIAL_RACES={len(schedules)}", flush=True)
     heartbeat = {
@@ -733,6 +791,43 @@ def collect_loop(data_dir: Path) -> int:
                     schedules.update(load_program_for_keys(program_base, target, probe_keys))
                     last_program_probe = time.monotonic()
                 now = datetime.now(TZ)
+                due_groups = []
+                for key, schedule in schedules.items():
+                    for group in schedule.get("sixli_groups", []):
+                        first = next((item for (candidate_track, _), item in schedules.items()
+                                      if candidate_track == key[0] and group in item.get("sixli_groups", [])
+                                      and item.get("sixli_first_leg")), None)
+                        when = race_datetime(target, first.get("post_time")) if first else None
+                        if (key[0], group) not in frozen_groups and when and now >= when:
+                            due_groups.append((group, key[0]))
+                if due_groups:
+                    refreshed = load_program_for_keys(
+                        program_base, target, {(track, 0) for _, track in due_groups}
+                    )
+                    schedules.update(refreshed)
+                    for group, track in sorted(set(due_groups)):
+                        group_races = {}
+                        fresh_track_keys = {race_track for race_track, _ in refreshed}
+                        fresh_schedule = refreshed if track in fresh_track_keys else {}
+                        for (race_track, race_no), item in fresh_schedule.items():
+                            if race_track == track and group in item.get("sixli_groups", []):
+                                group_races[str(race_no)] = {
+                                    str(n): v.get("agf_pct") for n, v in item.get("runners", {}).items()
+                                }
+                        freeze = {"kind": "AGF_FREEZE", "source": "media-cdn-program-csv",
+                                  "group": group, "hipodrom_key": track,
+                                  "frozen_at_tr": datetime.now(TZ).isoformat(),
+                                  "first_leg_post_time": next((x.get("post_time") for (t, _), x in schedules.items()
+                                      if t == track and x.get("sixli_first_leg")
+                                      and group in x.get("sixli_groups", [])), None),
+                                  "races": group_races}
+                        live_analysis.append_jsonl(signal_path, freeze)
+                        frozen_groups.add((track, group))
+                        for (race_track, race_no), item in schedules.items():
+                            if race_track == track and group in item.get("sixli_groups", []):
+                                item["frozen_agf"] = group_races.get(str(race_no), {})
+                        print(f"AGF_FREEZE TR={freeze['frozen_at_tr']} GROUP={group} "
+                              f"RACES={len(group_races)} SOURCE=media-cdn-program-csv", flush=True)
                 future = []
                 for key, schedule in schedules.items():
                     post = schedule.get("post_time")
@@ -792,6 +887,31 @@ def collect_loop(data_dir: Path) -> int:
                             except (UnicodeDecodeError, json.JSONDecodeError):
                                 linked_payload = result_body.decode("utf-8", errors="replace")
                             append_result_observation(result_path, target, linked_payload, result_url)
+                    if os.environ.get("NTFY_TOPIC", "").strip():
+                        for result_row in live_analysis.read_jsonl(result_path):
+                            if result_row.get("result_status") != "PARSED":
+                                continue
+                            if not result_row.get("hipodrom_key") or not result_row.get("kosu_no"):
+                                continue
+                            result_key = (f"{target.isoformat()}:{result_row['hipodrom_key']}:"
+                                          f"{result_row['kosu_no']}:RESULT")
+                            if result_key in sent_notifications:
+                                continue
+                            try:
+                                live_analysis.ntfy_publish(
+                                    os.environ["NTFY_TOPIC"],
+                                    f"SONUÇ | {result_row['hipodrom_key']} K{result_row['kosu_no']} "
+                                    f"| sonuç ayrıştırıldı; kağıt takip güncellenecek."
+                                )
+                                live_analysis.append_jsonl(signal_path, {
+                                    "kind": "NOTIFICATION_SENT", "event_key": result_key,
+                                    "event": "RESULT", "sent_at_tr": datetime.now(TZ).isoformat(),
+                                })
+                                sent_notifications.add(result_key)
+                            except Exception as exc:
+                                print(f"NTFY_FAIL TR={datetime.now(TZ).isoformat(timespec='seconds')} "
+                                      f"EVENT=RESULT ERROR={type(exc).__name__}", flush=True)
+                live_analysis.sync_paper_results(result_path, signal_path, target)
                 validate_date = checksum.get("date")
                 if validate_date:
                     parsed_date = parse_date(str(validate_date))
@@ -889,6 +1009,43 @@ def collect_loop(data_dir: Path) -> int:
                 if not schedules or not all(key in schedules for key in market_keys):
                     schedules.update(load_program_for_keys(program_base, target, market_keys))
                 now = datetime.now(TZ)
+                due_groups = []
+                for race_key, schedule in schedules.items():
+                    for group in schedule.get("sixli_groups", []):
+                        first = next((item for (candidate_track, _), item in schedules.items()
+                                      if candidate_track == race_key[0] and group in item.get("sixli_groups", [])
+                                      and item.get("sixli_first_leg")), None)
+                        when = race_datetime(target, first.get("post_time")) if first else None
+                        if (race_key[0], group) not in frozen_groups and when and now >= when:
+                            due_groups.append((group, race_key[0]))
+                if due_groups:
+                    tracks_to_refresh = {track for _, track in due_groups}
+                    schedules.update(load_program_for_keys(
+                        program_base, target, {(track, 0) for track in tracks_to_refresh}
+                    ))
+                    for group, track in sorted(set(due_groups)):
+                        group_races = {}
+                        fresh_track_keys = {race_track for race_track, _ in refreshed}
+                        fresh_schedule = refreshed if track in fresh_track_keys else {}
+                        for (race_track, race_no), item in fresh_schedule.items():
+                            if race_track == track and group in item.get("sixli_groups", []):
+                                group_races[str(race_no)] = {
+                                    str(n): v.get("agf_pct") for n, v in item.get("runners", {}).items()
+                                }
+                        freeze = {"kind": "AGF_FREEZE", "source": "media-cdn-program-csv",
+                                  "group": group, "hipodrom_key": track,
+                                  "frozen_at_tr": datetime.now(TZ).isoformat(),
+                                  "first_leg_post_time": next((x.get("post_time") for (t, _), x in schedules.items()
+                                      if t == track and x.get("sixli_first_leg")
+                                      and group in x.get("sixli_groups", [])), None),
+                                  "races": group_races}
+                        live_analysis.append_jsonl(signal_path, freeze)
+                        frozen_groups.add((track, group))
+                        for (race_track, race_no), item in schedules.items():
+                            if race_track == track and group in item.get("sixli_groups", []):
+                                item["frozen_agf"] = group_races.get(str(race_no), {})
+                        print(f"AGF_FREEZE TR={freeze['frozen_at_tr']} GROUP={group} "
+                              f"RACES={len(group_races)} SOURCE=media-cdn-program-csv", flush=True)
                 future = []
                 for key, schedule in schedules.items():
                     post = schedule.get("post_time")
@@ -975,8 +1132,133 @@ def collect_loop(data_dir: Path) -> int:
                           f"RACE={race_key[0]}-{race_key[1]} HTTP={status} "
                           f"timestampDiff={json.dumps(raw_diff, ensure_ascii=False)} diff_seconds={diff}",
                           flush=True)
+                    if diff is not None and diff < -120:
+                        log_skip(race_key, "NONE", "POST_TIME_PASSED", "POST_WINDOW_EXPIRED",
+                                 logged_skips)
+                        continue
                     if diff is not None and diff > 0:
                         timestamps.append((diff, race_key, raw_diff))
+                    market = parse_ganyan(race_raw) if race_raw is not None else None
+                    schedule = schedules.get(race_key) or {}
+                    odds_now = {int(n): float(v["ganyan"]) for n, v in (market or {}).items()
+                                if v.get("ganyan") is not None}
+                    frozen_agf = {int(n): live_analysis.parse_agf_percent(v)
+                                  for n, v in (schedule.get("frozen_agf") or {}).items()}
+                    withdrawn = {int(n) for n, v in schedule.get("runners", {}).items()
+                                 if v.get("withdrawn")}
+                    prior = previous_odds.get(race_key)
+                    suspicious = live_analysis.detect_suspicious_withdrawals(odds_now, prior)
+                    analysis = live_analysis.analyze_race(odds_now, frozen_agf, withdrawn | suspicious)
+                    pool_snapshot = live_analysis.extract_pool_snapshot(race_raw)
+                    sample_at = datetime.now(TZ)
+                    prior_t5 = [r for r in signal_rows
+                                if r.get("kind") == "MARKET_SAMPLE"
+                                and r.get("hipodrom_key") == race_key[0]
+                                and r.get("kosu_no") == race_key[1]
+                                and isinstance(r.get("seconds_to_start"), (int, float))
+                                and 180 <= r["seconds_to_start"] <= 330]
+                    late_money = []
+                    if 30 <= (diff or -999) <= 90 and prior_t5:
+                        base_sample = min(prior_t5, key=lambda r: abs(r["seconds_to_start"] - 300))
+                        base_pg = {int(r["at_no"]): r.get("p_g") for r in
+                                   (base_sample.get("analysis") or {}).get("runners", [])}
+                        gains = {
+                            r["at_no"]: r["p_g"] - base_pg[r["at_no"]]
+                            for r in analysis.get("runners", [])
+                            if r.get("p_g") is not None and base_pg.get(r["at_no"]) is not None
+                        }
+                        biggest_gain = max(gains.values(), default=0.0)
+                        if biggest_gain >= 0.02:
+                            late_money = [n for n, gain in gains.items()
+                                          if abs(gain - biggest_gain) <= 1e-12]
+                    agf_ranked = sorted(
+                        (r for r in analysis.get("runners", []) if r.get("p_a") is not None),
+                        key=lambda r: r["p_a"], reverse=True
+                    )
+                    double_rule = (agf_ranked[1]["at_no"] if len(agf_ranked) > 1
+                                   and agf_ranked[1]["at_no"] in late_money else None)
+                    close_reference = [r for r in signal_rows
+                                       if r.get("kind") == "MARKET_SAMPLE"
+                                       and r.get("hipodrom_key") == race_key[0]
+                                       and r.get("kosu_no") == race_key[1]
+                                       and isinstance(r.get("seconds_to_start"), (int, float))
+                                       and 0 < r["seconds_to_start"] <= 90]
+                    close_movement = {}
+                    if -120 <= (diff or 1) <= 0 and close_reference:
+                        ref = min(close_reference, key=lambda r: r["seconds_to_start"])
+                        ref_pg = {int(r["at_no"]): r.get("p_g") for r in
+                                  (ref.get("analysis") or {}).get("runners", [])}
+                        close_movement = {str(r["at_no"]): r["p_g"] - ref_pg[r["at_no"]]
+                                          for r in analysis.get("runners", [])
+                                          if r.get("p_g") is not None and ref_pg.get(r["at_no"]) is not None}
+                    sample = {
+                        "kind": "MARKET_SAMPLE", "source": "GHA_COLLECTOR",
+                        "date": target.isoformat(), "hipodrom_key": race_key[0], "kosu_no": race_key[1],
+                        "captured_at_tr": sample_at.isoformat(), "seconds_to_start": diff,
+                        "post_time": schedule.get("post_time"), "schedule": {
+                            "post_time": schedule.get("post_time"),
+                            "expected_buckets": len(BUCKET_OFFSETS),
+                            "sixli_groups": schedule.get("sixli_groups", []),
+                        },
+                        "agf_status": analysis.get("agf_status", "AGF_YOK"),
+                        "frozen_agf": frozen_agf or None, "analysis": analysis,
+                        "late_money_t5_to_t1": late_money, "double_rule_agf2_late": double_rule,
+                        "close_movement_t1_to_start": close_movement or None,
+                        "exotic_analysis": live_analysis.value_tickets(analysis, None),
+                        "odds": {str(k): v for k, v in odds_now.items()},
+                        "suspicious_withdrawals": sorted(suspicious),
+                        "pools": pool_snapshot, "raw_market": race_raw,
+                        "market_http_status": status,
+                    }
+                    live_analysis.append_jsonl(signal_path, sample)
+                    signal_rows.append(sample)
+                    if diff is not None and 60 <= diff <= 180:
+                        for runner in analysis.get("runners", []):
+                            if not runner.get("value_signal"):
+                                continue
+                            paper_key = f"{target.isoformat()}:{race_key[0]}:{race_key[1]}:{runner['at_no']}"
+                            if paper_key in paper_signal_keys:
+                                continue
+                            paper_row = {
+                                "kind": "PAPER_SIGNAL", "event_key": paper_key,
+                                "date": target.isoformat(), "hipodrom_key": race_key[0],
+                                "kosu_no": race_key[1], "at_no": runner["at_no"],
+                                "signal_at_tr": sample_at.isoformat(), "bucket": "T-2",
+                                "p_f": runner.get("p_f"), "p_a": runner.get("p_a"),
+                                "p_g": runner.get("p_g"), "ganyan_t2": runner.get("ganyan"),
+                                "ev": runner.get("fusion_value"), "threshold": 1.10,
+                                "result_status": "PENDING", "net_return": None,
+                            }
+                            live_analysis.append_jsonl(signal_path, paper_row)
+                            signal_rows.append(paper_row)
+                            paper_signal_keys.add(paper_key)
+                    previous_odds[race_key] = odds_now
+                    topic = os.environ.get("NTFY_TOPIC", "").strip()
+                    if topic and diff is not None and diff > 0:
+                        for event, threshold in (("T-25", 1500), ("T-5", 300), ("T-1", 60)):
+                            cadence = 60 if threshold == 1500 else (10 if threshold == 300 else 5)
+                            if threshold - cadence * 1.5 < diff <= threshold:
+                                event_key = f"{target.isoformat()}:{race_key[0]}:{race_key[1]}:{event}"
+                                if event_key not in sent_notifications:
+                                    evs = [r for r in analysis.get("runners", []) if r.get("value_signal")]
+                                    names = ",".join(f"{r['at_no']}({r['fusion_value']:.2f})" for r in evs[:4]) or "yok"
+                                    message = (f"{event} | {race_key[0]} K{race_key[1]} | "
+                                               f"AGF={analysis.get('agf_status')} | "
+                                               f"Füzyon EV eşiği sinyali: {names} | kağıt modu")
+                                    try:
+                                        live_analysis.ntfy_publish(topic, message)
+                                        sent = {"kind": "NOTIFICATION_SENT", "event_key": event_key,
+                                                "event": event, "race": f"{race_key[0]}-{race_key[1]}",
+                                                "sent_at_tr": datetime.now(TZ).isoformat(),
+                                                "message": message}
+                                        live_analysis.append_jsonl(signal_path, sent)
+                                        sent_notifications.add(event_key)
+                                        print(f"NTFY TR={sent['sent_at_tr']} EVENT={event} "
+                                              f"RACE={sent['race']} status=OK", flush=True)
+                                    except Exception as exc:
+                                        print(f"NTFY_FAIL TR={datetime.now(TZ).isoformat(timespec='seconds')} "
+                                              f"EVENT={event} RACE={race_key[0]}-{race_key[1]} "
+                                              f"ERROR={type(exc).__name__}", flush=True)
                     nearest = nearest_bucket(diff)
                     choice = choose_bucket(diff)
                     if choice is None:
@@ -994,7 +1276,6 @@ def collect_loop(data_dir: Path) -> int:
                         log_skip(race_key, bucket, "ALREADY_WRITTEN", logged=logged_skips)
                         continue
 
-                    market = parse_ganyan(race_raw) if race_raw is not None else None
                     official = set(schedule.get("at_nos", set())) if schedule else set()
                     if race_raw is None:
                         record_status = "MARKET_TOKEN_MISSING" if status == "NO_TOKEN" else f"MARKET_HTTP_{status}"
@@ -1034,6 +1315,12 @@ def collect_loop(data_dir: Path) -> int:
                     with jsonl_path.open("a", encoding="utf-8", newline="\n") as output:
                         output.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                     seen.add(record_key)
+                    live_analysis.append_jsonl(signal_path, {
+                        "kind": "BUCKET_CAPTURE", "date": target.isoformat(),
+                        "hipodrom_key": race_key[0], "kosu_no": race_key[1],
+                        "bucket": bucket, "captured_at_tr": captured_at.isoformat(),
+                        "ganyan": {str(k): v for k, v in odds_now.items()},
+                    })
                     loop_written += 1
                     written_total += 1
                     print(f"CAPTURE TR={captured_at.isoformat(timespec='seconds')} "
@@ -1117,7 +1404,9 @@ def collect_loop(data_dir: Path) -> int:
                 if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
                     raise CollectorError("GIT_PUSH_FAILED")
                 last_push = time.monotonic()
-            wait = max(0.0, POLL_SECONDS - (time.monotonic() - cycle_start))
+            closest = min((row[0] for row in timestamps), default=None)
+            cadence = live_analysis.sample_interval(closest)
+            wait = max(0.0, cadence - (time.monotonic() - cycle_start))
             time.sleep(wait)
     except CollectorError as exc:
         end_reason = str(exc)

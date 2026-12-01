@@ -27,3 +27,22 @@ GitHub Actions'ta `tjk-muhtemel-collector` #3 çalışması, run ID `46263505211
 GitHub web görünümünde loglar oturum açmadan gösterilmedi; çalışan job log uç noktası da o anda kullanılabilir bir log arşivi döndürmedi. Bu nedenle ilk 3 dakikanın checksum HTTP satırı/200 kodu ve canlı log ekran görüntüsü doğrulanamadı. JSONL ve heartbeat verileri TJK market verisinin alındığını gösteriyor; fakat bu kayıtlar checksum HTTP kodunu tek başına kanıtlamaz.
 
 ADIM 7 importer `--dry-run` henüz çalıştırılmadı.
+
+## 2026-12-01 15:49 TR — Canlı analiz/kağıt takip v1 hazırlığı
+
+- Yetki sınırı: yalnızca sinyorX-ai/bankoray-collector değiştirildi. PC collector, Task Scheduler, veritabanı ve diğer repolar değiştirilmedi.
+- AGF kaynağı: https://medya-cdn.tjk.org/raporftp/TJKPDF/2026/2026-12-01/CSV/GunlukYarisProgrami/01.12.2026-Adana-GunlukYarisProgrami-TR.csv
+- 15:48:14 TR salt okunur çekim: HTTP 200; SHA-256 `6a4df2bb4630a219cf024394ebdfcb18ef6041e418b7a47dcf7bd96bd9405ee8`; 1-9. koşular toplamında at/AGF doluluğu sırasıyla 13/13, 11/11, 12/12, 12/12, 15/15, 13/13, 15/15, 13/13, 18/18. Çekim K4'ün 15:30 başlangıcından sonra, K5'in 16:00 başlangıcından önce alındı; ikinci altılı için program anlık görüntüsüdür, bugünkü yeni collector'ın canlı sinyal kaydı değildir.
+- robots.txt isteği HTTP 404 döndü; collector'ın mevcut kuralı 404'ü boş robots politikası olarak ele alıyor. CSV isteği robots kontrolü sonrası 200.
+- Aktif eski Actions #46627413067 iptal edilmedi ve aynı concurrency grubunda çalışıyor. Bu nedenle yeni sürüm bugün K5-K9'a paralel başlatılmadı; bugünkü yeni sürüm canlı kapsamı NO_DATA. Eski işin snapshot'ları yeni sinyal/kağıt kayıtları olarak gösterilmeyecek.
+- Kod: günlük CSV'den AGF/yolcu numarası/adı/çekilme işareti/altılı başlangıcı ayrıştırma; altılı ilk ayağı başladıktan sonra AGF dondurma; sabit FUSION_EV_V1; ham piyasa havuzları + sinyal örneklerini günlük JSONL'e ekleme; T-25/T-5/T-1 ve doğrulanmış sonuç bildirimleri; T-2 kağıt sinyali ve rapor/KAGIT_TAKIP.md. Sonuç veya final ganyan formatı doğrulanmadığından sonuç/net getiri NO_DATA olarak kalır.
+- NTFY_TOPIC secret'ı workflow ortamına bağlandı; telefona tam metin "Bankoray test" gönderen ayrı workflow_dispatch workflow'u eklendi. Gönderim push sonrası tetiklenip Actions sonucu doğrulanacak.
+- Test durumu: Python derleme ve 7 birim test geçti; her iki workflow YAML dosyası PyYAML ile parse edildi (12:44Z / 15:44 TR).
+
+## 2026-12-01 15:58 TR — Son kontrol
+
+- Gerçek medya-cdn CSV'si mevcut parser ile tekrar okundu: ADANA, 9 koşu, 122 at, 122 dolu AGF; altılı ilk ayakları K1 14:00 ve K4 15:30.
+- Son doğrulama: py_compile başarılı; 9/9 unittest başarılı; collect.yml ve ntfy-test.yml PyYAML parse başarılı; git diff --check temiz.
+- Kaynak URL değişkenleri yalnızca medya-cdn.tjk.org, vhs-medya.tjk.org ve vhs-medya-cdn.tjk.org host'larına izin verecek biçimde sınırlandı. Gerçek repo variables host'ları bu üç izinli host ile eşleşti.
+- #46627413067 hâlâ in_progress (15:57:51 TR kontrolü); iptal edilmedi. Bugünkü yeni kodlu K5-K9 canlı çalışma bu nedenle başlamadı ve tamamlanmış gibi raporlanmayacak.
+- Push sonrası ayrı ntfy-test workflow'u hemen dispatch edilecek; telefona gönderilen test mesajının Actions HTTP sonucu ve TR gönderim zamanı ayrıca kaydedilecek. İlk gerçek yarış sinyali henüz yok; sonraki uygun üretim çalışmasıyla oluşacak.

@@ -73,4 +73,5 @@ jobs:
           MARKET_CDN_BASE_URL: ${{ vars.MARKET_CDN_BASE_URL }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: python -X utf8 collector/run_loop.py --data-dir data

@@ -1,0 +1,26 @@
+name: ntfy-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  send-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send exact test notification
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        shell: bash
+        run: |
+          if [[ -z "$NTFY_TOPIC" ]]; then
+            echo "NTFY_TOPIC secret is missing" >&2
+            exit 1
+          fi
+          code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --request POST --header 'Title: BANKORAY' \
+            --data-binary 'Bankoray test' "https://ntfy.sh/$NTFY_TOPIC")
+          echo "NTFY_HTTP=$code"
+          [[ "$code" == "200" || "$code" == "201" ]]
