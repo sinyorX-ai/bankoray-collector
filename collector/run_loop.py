@@ -62,6 +62,10 @@ class CollectorError(RuntimeError):
     pass
 
 
+class NetworkRetriesExhausted(CollectorError):
+    pass
+
+
 def normalize(value: object) -> str:
     text = unicodedata.normalize("NFKD", str(value or "").strip().upper())
     return "".join(ch for ch in text if not unicodedata.combining(ch)).replace("İ", "I").replace("ı", "I")
@@ -195,6 +199,32 @@ def get_json(url: str, allow_404: bool = False) -> tuple[dict | None, dict[str, 
     if not isinstance(value, dict):
         raise CollectorError(f"INVALID_JSON_ROOT:{short_url_name(url)}")
     return value, headers, status
+
+
+NETWORK_RETRY_DELAYS = (5, 15, 45)
+
+
+def with_network_retries(request_name: str, operation):
+    """Retry transient transport failures once, then let the caller skip this cycle."""
+    for attempt in range(len(NETWORK_RETRY_DELAYS) + 1):
+        try:
+            return operation()
+        except CollectorError as exc:
+            reason = str(exc)
+            retryable = reason.startswith(("HTTP_NETWORK_ERROR:", "HTTP_TIMEOUT:"))
+            if not retryable:
+                raise
+            if attempt == len(NETWORK_RETRY_DELAYS):
+                raise NetworkRetriesExhausted(f"{request_name}:{reason}") from None
+            delay = NETWORK_RETRY_DELAYS[attempt]
+            print(
+                f"RETRY TR={datetime.now(TZ).isoformat(timespec='seconds')} "
+                f"REQUEST={request_name} RETRY={attempt + 1}/3 "
+                f"ERROR={reason} WAIT_SECONDS={delay}",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise NetworkRetriesExhausted(f"{request_name}:RETRIES_EXHAUSTED")
 
 
 def csv_url(program_base: str, race_day: date, city: str) -> str:
@@ -647,7 +677,39 @@ def collect_loop(data_dir: Path) -> int:
             cycle_start = time.monotonic()
             cycle_no += 1
             loop_written = 0
-            checksum, checksum_status = fetch_runs(checksum_base, target)
+            heartbeat.pop("error", None)
+            try:
+                checksum, checksum_status = with_network_retries(
+                    "checksum.json", lambda: fetch_runs(checksum_base, target)
+                )
+            except NetworkRetriesExhausted as exc:
+                now = datetime.now(TZ)
+                heartbeat.update(
+                    updated_at_tr=now.isoformat(),
+                    cycles=cycle_no,
+                    status="NET_FAIL",
+                    error=str(exc),
+                    written_buckets=written_total,
+                    last_cycle_written=0,
+                )
+                write_heartbeat(heartbeat_path, heartbeat)
+                print(
+                    f"NET_FAIL TR={now.isoformat(timespec='seconds')} CYCLE={cycle_no} "
+                    f"REQUEST=checksum.json ATTEMPTS=4 ERROR={exc}",
+                    flush=True,
+                )
+                print(
+                    f"SUMMARY TR={now.isoformat(timespec='seconds')} "
+                    f"TOTAL_RACES=YOK NEXT=YOK NEXT_MIN=YOK WRITTEN_THIS_CYCLE=0 NET_FAIL=1",
+                    flush=True,
+                )
+                if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
+                    if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
+                        raise CollectorError("GIT_PUSH_FAILED")
+                    last_push = time.monotonic()
+                wait = max(0.0, POLL_SECONDS - (time.monotonic() - cycle_start))
+                time.sleep(wait)
+                continue
             if checksum.get("__checksum_404__"):
                 heartbeat.update(
                     updated_at_tr=datetime.now(TZ).isoformat(),
@@ -859,6 +921,7 @@ def collect_loop(data_dir: Path) -> int:
                         continue
 
                 timestamps: list[tuple[float, tuple[str, int], object]] = []
+                market_net_fail: tuple[tuple[str, int], str] | None = None
                 for race_key, run_value, token in runs:
                     schedule = schedules.get(race_key)
                     raw_diff = find_timestamp_diff(run_value)
@@ -872,7 +935,18 @@ def collect_loop(data_dir: Path) -> int:
                         ref = target.strftime("%Y/%m/%d")
                         url = f"{cdn_base}/muhtemeller/s/{ref}/{track}-{race_no}-{token}.json"
                         try:
-                            race_raw, headers, status = get_json(url, allow_404=True)
+                            race_raw, headers, status = with_network_retries(
+                                f"race-market:{track}-{race_no}",
+                                lambda: get_json(url, allow_404=True),
+                            )
+                        except NetworkRetriesExhausted as exc:
+                            failed = choose_bucket(diff)
+                            nearest = nearest_bucket(diff)
+                            bucket_name = failed[0] if failed else (nearest[0] if nearest else "UNKNOWN")
+                            log_skip(race_key, bucket_name, "NET_FAIL",
+                                     f"ATTEMPTS=4 ERROR={exc}", logged_skips)
+                            market_net_fail = (race_key, str(exc))
+                            break
                         except CollectorError as exc:
                             message = str(exc)
                             if message.startswith(("INVALID_JSON:", "INVALID_JSON_ROOT:")):
@@ -965,6 +1039,42 @@ def collect_loop(data_dir: Path) -> int:
                     print(f"CAPTURE TR={captured_at.isoformat(timespec='seconds')} "
                           f"RACE={race_key[0]}-{race_key[1]} BUCKET={bucket} "
                           f"STATUS={record_status} HTTP={status} RUNNERS={len(runners)}", flush=True)
+
+                if market_net_fail:
+                    failed_race, failure = market_net_fail
+                    now = datetime.now(TZ)
+                    heartbeat.update(
+                        updated_at_tr=now.isoformat(),
+                        cycles=cycle_no,
+                        status="NET_FAIL",
+                        error=failure,
+                        race_count=raw_race_count,
+                        tracked_race_count=race_count,
+                        next_race=None,
+                        next_minutes=None,
+                        written_buckets=written_total,
+                        last_cycle_written=loop_written,
+                    )
+                    write_heartbeat(heartbeat_path, heartbeat)
+                    print(
+                        f"NET_FAIL TR={now.isoformat(timespec='seconds')} CYCLE={cycle_no} "
+                        f"REQUEST=MARKET RACE={failed_race[0]}-{failed_race[1]} "
+                        f"ATTEMPTS=4 ERROR={failure}",
+                        flush=True,
+                    )
+                    print(
+                        f"SUMMARY TR={now.isoformat(timespec='seconds')} "
+                        f"TOTAL_RACES={raw_race_count} TR_TRACKED={race_count} "
+                        f"NEXT=YOK NEXT_MIN=YOK WRITTEN_THIS_CYCLE={loop_written} NET_FAIL=1",
+                        flush=True,
+                    )
+                    if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
+                        if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
+                            raise CollectorError("GIT_PUSH_FAILED")
+                        last_push = time.monotonic()
+                    wait = max(0.0, POLL_SECONDS - (time.monotonic() - cycle_start))
+                    time.sleep(wait)
+                    continue
 
                 last_times = [race_datetime(target, item.get("post_time")) for item in schedules.values() if item.get("post_time")]
                 last_times = [item for item in last_times if item is not None]
