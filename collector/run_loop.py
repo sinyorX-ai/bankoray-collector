@@ -8,6 +8,7 @@ SQLite and does not import or depend on the PC collector or model code.
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
@@ -28,9 +29,10 @@ import live_analysis
 
 TZ = ZoneInfo("Europe/Istanbul")
 USER_AGENT = "BANKORAY-GHA-Collector/1.0 (automated race-market data collection)"
-VERSION = "gha-jsonl-v2"
-BUCKET_OFFSETS = {"T-30": 1800, "T-10": 600, "T-5": 300, "T-2": 120}
-BUCKET_TOLERANCE_SECONDS = 60
+VERSION = "gha-jsonl-v3"
+BUCKET_OFFSETS = {f"T-{minute}": minute * 60 for minute in range(30, -1, -1)}
+BUCKET_TOLERANCE_SECONDS = 30
+RESULT_GRACE_MINUTES = 30
 POLL_SECONDS = 60
 MAX_RUNTIME_SECONDS = 340 * 60
 PUSH_INTERVAL_SECONDS = 10 * 60
@@ -377,7 +379,7 @@ def diff_seconds(value: object) -> float | None:
 
 
 def nearest_bucket(seconds_to_start: float | None) -> tuple[str, int, float] | None:
-    if seconds_to_start is None or seconds_to_start <= 0:
+    if seconds_to_start is None or seconds_to_start < 0:
         return None
     bucket, target = min(BUCKET_OFFSETS.items(), key=lambda item: abs(seconds_to_start - item[1]))
     return bucket, target, seconds_to_start - target
@@ -391,6 +393,133 @@ def choose_bucket(seconds_to_start: float | None) -> tuple[str, int, float] | No
     if abs(delta) > BUCKET_TOLERANCE_SECONDS:
         return None
     return bucket, int(seconds_to_start), delta
+
+
+POOL_LABELS = {
+    "IKILI": "ikili", "SIRALI IKILI": "sirali_ikili",
+    "CIFTE": "cifte", "UCLU BAHIS": "uclu",
+}
+
+
+def parse_pair_pools(meta: dict) -> dict:
+    pools = {}
+    for item in meta.get("bahisler") or []:
+        if not isinstance(item, dict):
+            continue
+        label = re.sub(r"^\d+\s*\.?\s*", "", normalize(item.get("B")))
+        name = POOL_LABELS.get(" ".join(label.split()))
+        prices = item.get("muhtemeller")
+        if name in {"ikili", "sirali_ikili", "cifte"} and isinstance(prices, list):
+            pools.setdefault(name, []).extend(
+                entry for entry in prices if isinstance(entry, dict)
+            )
+    return pools
+
+
+PAYOUT_CELL = re.compile(
+    r"^\s*(SIRALI\s+IKILI|IKILI|(?:\d+\s*\.?\s*)?CIFTE|UCLU\s+BAHIS)"
+    r"\s*\(([^)]+)\)\s*[:=]?\s*([\d.]+,\d{2}|\d+(?:\.\d{2})?)",
+    re.IGNORECASE,
+)
+
+
+def official_result_rows(body: bytes, target: date, track: str) -> list[dict]:
+    try:
+        decoded = body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        decoded = body.decode("cp1254")
+    lines = decoded.splitlines()
+    if not lines or target.strftime("%d.%m.%Y") not in lines[0]:
+        return []
+    if not any(normalize(city) in normalize(lines[0]) for city in HIPODROMES[track]):
+        return []
+
+    rows = []
+    race = None
+    finish = 0
+    number_column = odds_column = None
+    used = set()
+    for cells in csv.reader(lines, delimiter=";"):
+        if not cells:
+            continue
+        first = cells[0].strip()
+        header = RACE_HEADER.match(first.lstrip("\ufeff"))
+        if header:
+            race = int(header[1])
+            finish = 0
+            number_column = odds_column = None
+            used = set()
+            continue
+        if race is None:
+            continue
+        labels = [normalize(cell) for cell in cells]
+        if "AT NO" in labels and ("AT ISMI" in labels or "AT ADI" in labels):
+            number_column = labels.index("AT NO")
+            odds_column = labels.index("GANYAN") if "GANYAN" in labels else None
+            continue
+        if number_column is not None and len(cells) > number_column:
+            number = cells[number_column].strip()
+            if number.isdecimal() and int(number) > 0 and int(number) not in used:
+                if any("KOSMAZ" in label or "KOSMADI" in label for label in labels):
+                    continue
+                finish += 1
+                used.add(int(number))
+                rows.append({"kosu_no": race, "at_no": int(number),
+                             "finish_order": finish, "result_status": "PARSED",
+                             "ganyan_final": cells[odds_column].strip() or None
+                             if odds_column is not None and odds_column < len(cells) else None})
+                continue
+        for cell in cells:
+            match = PAYOUT_CELL.match(normalize(cell))
+            if match is None:
+                continue
+            label = re.sub(r"^\d+\s*\.?\s*", "", " ".join(match[1].split()))
+            amount = match[3]
+            if "," in amount:
+                amount = amount.replace(".", "").replace(",", ".")
+            rows.append({"kosu_no": race, "result_status": "PAYOUT",
+                         "pool": POOL_LABELS[label], "combination": match[2],
+                         "payout": amount, "official_label": cell.strip()})
+    return rows
+
+
+def collect_official_results(program_base, target, schedules, path, seen, next_probe):
+    now = datetime.now(TZ)
+    tracks = sorted({track for (track, _), race in schedules.items()
+                     if (post := race_datetime(target, race.get("post_time"))) and post <= now})
+    for track in tracks:
+        if time.monotonic() < next_probe.get(track, 0):
+            continue
+        next_probe[track] = time.monotonic() + PUSH_INTERVAL_SECONDS
+        for city in HIPODROMES[track]:
+            url = csv_url(program_base, target, city).replace(
+                "GunlukYarisProgrami", "GunlukYarisSonuclari"
+            )
+            try:
+                status, body, _ = get_bytes(url)
+                if status == 404:
+                    continue
+                if status != 200:
+                    print(f"RESULT_CSV TRACK={track} HTTP={status}", flush=True)
+                    break
+                rows = official_result_rows(body, target, track)
+            except (CollectorError, UnicodeError, csv.Error) as exc:
+                print(f"RESULT_CSV TRACK={track} ERROR={type(exc).__name__}", flush=True)
+                break
+            if not rows:
+                print(f"RESULT_CSV TRACK={track} STATUS=FORMAT_UNVERIFIED", flush=True)
+                continue
+            digest = hashlib.sha256(body).hexdigest()
+            if (track, digest) in seen:
+                break
+            with path.open("a", encoding="utf-8", newline="\n") as output:
+                for row in rows:
+                    row.update(date=target.isoformat(), hipodrom_key=track, source="MEDYA_CDN_CSV",
+                               source_url=url, csv_sha256=digest, observed_at_tr=now.isoformat())
+                    output.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+            seen.add((track, digest))
+            print(f"RESULT_CSV TRACK={track} STATUS=PARSED ROWS={len(rows)}", flush=True)
+            break
 
 
 def parse_ganyan(raw: dict) -> dict[int, dict] | None:
@@ -726,6 +855,9 @@ def collect_loop(data_dir: Path) -> int:
         "end_reason": None,
     }
     write_heartbeat(heartbeat_path, heartbeat)
+    seen_results = {(row.get("hipodrom_key"), row["csv_sha256"])
+                    for row in live_analysis.read_jsonl(result_path) if row.get("csv_sha256")}
+    next_result_probe = {}
 
     try:
         while True:
@@ -736,6 +868,8 @@ def collect_loop(data_dir: Path) -> int:
             cycle_no += 1
             loop_written = 0
             heartbeat.pop("error", None)
+            collect_official_results(program_base, target, schedules, result_path,
+                                     seen_results, next_result_probe)
             try:
                 checksum, checksum_status = with_network_retries(
                     "checksum.json", lambda: fetch_runs(checksum_base, target)
@@ -1020,9 +1154,10 @@ def collect_loop(data_dir: Path) -> int:
                             due_groups.append((group, race_key[0]))
                 if due_groups:
                     tracks_to_refresh = {track for _, track in due_groups}
-                    schedules.update(load_program_for_keys(
+                    refreshed = load_program_for_keys(
                         program_base, target, {(track, 0) for track in tracks_to_refresh}
-                    ))
+                    )
+                    schedules.update(refreshed)
                     for group, track in sorted(set(due_groups)):
                         group_races = {}
                         fresh_track_keys = {race_track for race_track, _ in refreshed}
@@ -1136,7 +1271,7 @@ def collect_loop(data_dir: Path) -> int:
                         log_skip(race_key, "NONE", "POST_TIME_PASSED", "POST_WINDOW_EXPIRED",
                                  logged_skips)
                         continue
-                    if diff is not None and diff > 0:
+                    if diff is not None and diff >= 0:
                         timestamps.append((diff, race_key, raw_diff))
                     market = parse_ganyan(race_raw) if race_raw is not None else None
                     schedule = schedules.get(race_key) or {}
@@ -1301,7 +1436,7 @@ def collect_loop(data_dir: Path) -> int:
                                             "favori": value["favori"], "market_status": "PRICED"})
                     captured_at = datetime.now(TZ)
                     row = {
-                        "schema_version": 2, "source": "GHA_COLLECTOR", "date": target.isoformat(),
+                        "schema_version": 3, "source": "GHA_COLLECTOR", "date": target.isoformat(),
                         "hipodrom_key": race_key[0], "kosu_no": race_key[1], "bucket": bucket,
                         "bucket_target_seconds_to_start": BUCKET_OFFSETS[bucket],
                         "actual_seconds_to_start": seconds_to_start, "bucket_delta_seconds": bucket_delta,
@@ -1311,6 +1446,7 @@ def collect_loop(data_dir: Path) -> int:
                         "record_status": record_status, "market_http_status": status,
                         "unexpected_market_at_nos": sorted(set(market or {}) - official) if official else [],
                         "runners": runners,
+                        "pair_pools": parse_pair_pools(market_meta),
                     }
                     with jsonl_path.open("a", encoding="utf-8", newline="\n") as output:
                         output.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -1392,7 +1528,7 @@ def collect_loop(data_dir: Path) -> int:
                     flush=True,
                 )
 
-                if last_times and datetime.now(TZ) >= max(last_times):
+                if last_times and datetime.now(TZ) >= max(last_times) + timedelta(minutes=RESULT_GRACE_MINUTES):
                     end_reason = "LAST_RACE_STARTED"
                     break
 
@@ -1408,8 +1544,8 @@ def collect_loop(data_dir: Path) -> int:
             cadence = live_analysis.sample_interval(closest)
             wait = max(0.0, cadence - (time.monotonic() - cycle_start))
             time.sleep(wait)
-    except CollectorError as exc:
-        end_reason = str(exc)
+    except Exception as exc:
+        end_reason = str(exc) if isinstance(exc, CollectorError) else f"UNEXPECTED:{type(exc).__name__}"
         heartbeat.update(status="ERROR", error=end_reason)
         write_heartbeat(heartbeat_path, heartbeat)
         print(f"STOP TR={datetime.now(TZ).isoformat(timespec='seconds')} reason={end_reason}", flush=True)
