@@ -66,6 +66,23 @@ class OfficialResultCsvTests(unittest.TestCase):
         self.assertNotIn((3, "ganyan", "2/11/10"), pools)      # 3'LÜ GANYAN is not GANYAN
         self.assertNotIn((3, "ikili", "1/10"), pools)          # PLASE İKİLİ is not İKİLİ
 
+    def test_named_race_header_time_after_name(self):
+        # Real 05.12.2026 Adana program line; ADANA-5 was missing from the parsed program.
+        line = ("5. Kosu :  H.BASRİ KARABUCAK KOŞUSU 17.00;G 3; 3 ve Yukarı İngilizler; 58.50kg; "
+                "60.00 kg; 60.00 kg; 1900m; Kum;;;;Rekor Derece :2.00.00")
+        match = run_loop.RACE_HEADER.match(line)
+        self.assertEqual((match[1], match[2]), ("5", "17.00"))
+        match = run_loop.RACE_HEADER.match("6. Kosu :   17.30;ŞARTLI 4; 2 Yaşlı İngilizler; 57.00kg")
+        self.assertEqual((match[1], match[2]), ("6", "17.30"))
+        match = run_loop.RACE_HEADER.match("3. Kosu :  19 MAYIS KOŞUSU 21.15;G 2; 1600m")
+        self.assertEqual((match[1], match[2]), ("3", "21.15"))
+        self.assertIsNone(run_loop.RACE_HEADER.match("6. ÇİFTE Bu koşudan başlar;GANYAN"))
+        csv_text = ("Adana;(gün);05/12/2026\n" + line + "\n"
+                    "At No;At İsmi;Yaş;Baba;Anne;Kilo;Jokey;Sahip;Antrenör;St;AGF\n"
+                    "1;AT BİR;3;X;Y;55;J;S;A;1;%60,00\n")
+        track, schedules = run_loop.parse_program_csv(csv_text.encode("utf-8"), "2026-12-05")
+        self.assertEqual(schedules[("ADANA", 5)]["post_time"], "17:00")
+
     def test_wrong_date_or_track_returns_nothing(self):
         body = (FIXTURES / "result_20261204_ANTALYA.csv").read_bytes()
         self.assertEqual(run_loop.official_result_rows(body, date(2026, 12, 5), "ANTALYA"), [])

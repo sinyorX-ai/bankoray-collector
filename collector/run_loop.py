@@ -69,8 +69,9 @@ HIPODROMES = {
     "KOCAELI": ["Kocaeli"],
     "SANLIURFA": ["Şanlıurfa", "Sanliurfa"],
 }
+# Named races put the race name before the time: "5. Kosu :  H.BASRİ KARABUCAK KOŞUSU 17.00;G 3; ..."
 RACE_HEADER = re.compile(
-    r"^\s*(\d+)\s*\.\s*Ko(?:ş|s)u\s*:\s*(\d{1,2}[.:]\d{2})",
+    r"^\s*(\d+)\s*\.\s*Ko(?:ş|s)u\s*:\s*(?:[^;]*?\s)?(\d{1,2}[.:]\d{2})\s*(?:;|$)",
     re.IGNORECASE,
 )
 
