@@ -75,6 +75,22 @@ def main() -> int:
     schedules = run_loop.load_program_for_keys(base, today, {(t, 0) for t in run_loop.HIPODROMES})
     window = run_loop.day_window(today, schedules)
     print(f"TODAY_PROGRAM date={today} races={len(schedules)}")
+    for track in sorted({t for t, _ in schedules}):
+        numbers = sorted(r for t, r in schedules if t == track)
+        if numbers != list(range(1, max(numbers) + 1)):
+            # Gap in parsed race numbers: show the raw race header lines of the official CSV.
+            for city in run_loop.HIPODROMES[track]:
+                status, body, _ = run_loop.get_bytes(run_loop.csv_url(base, today, city))
+                if status != 200:
+                    continue
+                (args.out / f"program_{today:%Y%m%d}_{track}.csv").write_bytes(body)
+                lines = body.decode("utf-8-sig", errors="replace").splitlines()
+                for index, line in enumerate(lines):
+                    if "kosu" in run_loop.normalize(line).lower() or "KOSU" in run_loop.normalize(line):
+                        print(f"  GAP {track} parsed={numbers} RAW[{index}] {line[:160]}")
+                        for follow in lines[index + 1:index + 3]:
+                            print(f"      {follow[:160]}")
+                break
     for (track, race_no), item in sorted(schedules.items(), key=lambda kv: (kv[1].get('post_time') or '', kv[0])):
         print(f"  {track}-{race_no} post_time_tr={item.get('post_time')}")
     if window:
