@@ -1,0 +1,41 @@
+name: collector-heartbeat-watch
+
+# Every 15 min between 10:00 and 00:59 TR: ntfy alert when the collector heartbeat in the
+# data repository is older than 15 min (or missing) while the official-program window is open.
+on:
+  schedule:
+    - cron: "*/15 7-21 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Evaluate only, never send ntfy"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collector-heartbeat-watch
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Check heartbeat
+        env:
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PROGRAM_CSV_BASE_URL: ${{ vars.PROGRAM_CSV_BASE_URL }}
+        run: python -X utf8 collector/heartbeat_watch.py ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '--dry-run' || '' }}
