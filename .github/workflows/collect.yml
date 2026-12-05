@@ -2,9 +2,13 @@ name: tjk-muhtemel-collector
 run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.chain_date != '' && format('tjk-muhtemel-collector [chain:{0}:{1}]', inputs.chain_date, inputs.chain_depth) || 'tjk-muhtemel-collector' }}
 
 on:
+  # 07:00 UTC = 10:00 TR (Turkey has no DST). Each run waits for the official-program window
+  # (first post - 60 min .. last post + 30 min) and chains itself every 5.5 h until the window
+  # ends. 08:41 UTC is a backup in case GitHub drops or delays the 07:00 event; while a run
+  # is active it waits in the concurrency group and a chain link replaces it.
   schedule:
-    - cron: "30 8 * * *"
-    - cron: "30 14 * * *"
+    - cron: "0 7 * * *"
+    - cron: "41 8 * * *"
   workflow_dispatch:
     inputs:
       chain_date:
@@ -74,4 +78,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          CHAIN_DEPTH: ${{ inputs.chain_depth }}
         run: python -X utf8 collector/run_loop.py --data-dir data

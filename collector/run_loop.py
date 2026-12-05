@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
@@ -29,16 +29,30 @@ import live_analysis
 
 TZ = ZoneInfo("Europe/Istanbul")
 USER_AGENT = "BANKORAY-GHA-Collector/1.0 (automated race-market data collection)"
-VERSION = "gha-jsonl-v3"
+VERSION = "gha-jsonl-v4"
 BUCKET_OFFSETS = {f"T-{minute}": minute * 60 for minute in range(30, -1, -1)}
 BUCKET_TOLERANCE_SECONDS = 30
 RESULT_GRACE_MINUTES = 30
 POLL_SECONDS = 60
-MAX_RUNTIME_SECONDS = 340 * 60
+# One chain link runs 5.5 h; the job timeout (360 min) leaves room for setup and the final push.
+MAX_RUNTIME_SECONDS = 330 * 60
+MAX_RUNTIME_REASON = "MAX_RUNTIME_330M"
 PUSH_INTERVAL_SECONDS = 10 * 60
 MIN_REQUEST_INTERVAL_SECONDS = 1.0
-EARLY_START_BUFFER_SECONDS = 40 * 60
-MAX_DAILY_CHAIN_LINKS = 4
+# Collection window from the official program: first post - 60 min .. last post + 30 min.
+WINDOW_LEAD_SECONDS = 60 * 60
+WINDOW_TAIL_SECONDS = RESULT_GRACE_MINUTES * 60
+EARLY_START_BUFFER_SECONDS = WINDOW_LEAD_SECONDS
+# A run that starts before this TR hour (a late cron from the previous day) and cannot reach
+# the window within its runtime exits without chaining; the 10:00 TR cron covers the day.
+DAILY_START_HOUR_TR = 9
+# A market payload whose generation time (timestamp - timestampDiff) is older than this is stale.
+STALE_PAYLOAD_SECONDS = 120
+MAX_DAILY_CHAIN_LINKS = 5
+DONE_REASONS = {"RUNS_EMPTY", "LAST_RACE_STARTED", "WINDOW_END", "BEFORE_DAILY_START"}
+OK_REASONS = DONE_REASONS | {MAX_RUNTIME_REASON}
+NO_CHAIN_PREFIXES = ("CONFIG_INVALID", "SOURCE_HOST_NOT_ALLOWED", "ROBOTS_", "HTTP_403", "URL_REJECTED",
+                     "CROSS_HOST_REDIRECT_REJECTED", "CHECKSUM_DATE_MISMATCH")
 LAST_REQUEST_MONOTONIC = 0.0
 ROBOTS_CACHE: dict[str, RobotFileParser] = {}
 
@@ -395,6 +409,63 @@ def choose_bucket(seconds_to_start: float | None) -> tuple[str, int, float] | No
     return bucket, int(seconds_to_start), delta
 
 
+def day_window(target: date, schedules: dict) -> tuple[datetime, datetime] | None:
+    """TR window from the official program: first post - 60 min, last post + 30 min."""
+    posts = [race_datetime(target, item.get("post_time")) for item in schedules.values()
+             if item.get("post_time")]
+    posts = [post for post in posts if post is not None]
+    if not posts:
+        return None
+    return (min(posts) - timedelta(seconds=WINDOW_LEAD_SECONDS),
+            max(posts) + timedelta(seconds=WINDOW_TAIL_SECONDS))
+
+
+def epoch_to_tr(value: object) -> datetime | None:
+    """Market payload timestamps are UTC epoch seconds (or ms); return an aware TR datetime."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        seconds = float(str(value).strip())
+    except ValueError:
+        return None
+    if seconds > 1e12:
+        seconds /= 1000.0
+    if not 1e9 < seconds < 4e9:
+        return None
+    return datetime.fromtimestamp(seconds, timezone.utc).astimezone(TZ)
+
+
+def http_date_to_tr(value: object) -> str | None:
+    from email.utils import parsedate_to_datetime
+    try:
+        parsed = parsedate_to_datetime(str(value))
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed is None or parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(TZ).isoformat()
+
+
+def official_seconds_to_start(target: date, schedule: dict | None, now: datetime) -> float | None:
+    """Seconds until the official program post time (TR); never derived from the payload."""
+    post = race_datetime(target, schedule.get("post_time")) if schedule and schedule.get("post_time") else None
+    return None if post is None else (post - now).total_seconds()
+
+
+def payload_freshness(source_timestamp: object, diff: float | None,
+                      now: datetime) -> tuple[str, float | None, datetime | None]:
+    """A payload was generated at timestamp - timestampDiff; once a race starts the CDN keeps
+    serving the frozen payload, so its age grows while timestampDiff stays constant."""
+    stamp = epoch_to_tr(source_timestamp)
+    if stamp is None or diff is None:
+        return "PAYLOAD_TIME_UNKNOWN", None, None
+    generated = stamp - timedelta(seconds=diff)
+    age = (now - generated).total_seconds()
+    if abs(age) > STALE_PAYLOAD_SECONDS:
+        return "STALE_PAYLOAD", age, generated
+    return "FRESH", age, generated
+
+
 POOL_LABELS = {
     "IKILI": "ikili", "SIRALI IKILI": "sirali_ikili",
     "CIFTE": "cifte", "UCLU BAHIS": "uclu",
@@ -561,24 +632,39 @@ def log_skip(race_key, bucket: str, reason: str, details: str = "", logged=None)
           f"RACE={race_key[0]}-{race_key[1]} BUCKET={bucket} REASON={reason}{suffix}", flush=True)
 
 
+def chain_wanted(target: date, schedules: dict, end_reason: str, now: datetime) -> str | None:
+    """Return None when the next link should be dispatched, else the reason not to."""
+    if end_reason in DONE_REASONS:
+        return "DAY_DONE"
+    if end_reason.startswith(NO_CHAIN_PREFIXES):
+        return "NON_RETRYABLE"
+    window = day_window(target, schedules)
+    if window is None:
+        return "NO_PROGRAM"
+    if now >= window[1]:
+        return "WINDOW_ENDED"
+    return None
+
+
 def dispatch_chain_if_needed(target: date, schedules: dict, end_reason: str) -> None:
-    if end_reason != "MAX_RUNTIME_340M":
-        return
     now = datetime.now(TZ)
+    blocked = chain_wanted(target, schedules, end_reason, now)
+    if blocked:
+        print(f"CHAIN TR={now.isoformat(timespec='seconds')} result={blocked} end_reason={end_reason}",
+              flush=True)
+        return
     pending = []
     for key, schedule in schedules.items():
         post_time = schedule.get("post_time")
         when = race_datetime(target, post_time) if post_time else None
         if when and when > now:
             pending.append((key, when))
-    if not pending:
-        print(f"CHAIN TR={now.isoformat(timespec='seconds')} result=NO_UNSTARTED_RACES", flush=True)
-        return
+    pending.sort(key=lambda item: item[1])
     if not (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")):
         raise CollectorError("CHAIN_TOKEN_MISSING")
     try:
         listed = subprocess.run(["gh", "run", "list", "--workflow", "collect.yml", "--limit", "100",
-                                 "--json", "displayTitle"], capture_output=True, text=True,
+                                 "--json", "displayTitle,status,databaseId"], capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", check=False)
     except OSError as exc:
         raise CollectorError(f"CHAIN_GH_UNAVAILABLE:{type(exc).__name__}") from None
@@ -588,6 +674,16 @@ def dispatch_chain_if_needed(target: date, schedules: dict, end_reason: str) -> 
         runs = json.loads(listed.stdout)
     except json.JSONDecodeError:
         raise CollectorError("CHAIN_RUN_LIST_INVALID_JSON") from None
+    # The concurrency group keeps one pending run; a newer pending run cancels the older one.
+    # If another run (backup cron or chain link) is already waiting, it will continue the day.
+    own_id = os.environ.get("GITHUB_RUN_ID", "")
+    waiting = [row for row in runs if isinstance(row, dict)
+               and row.get("status") in {"queued", "pending", "waiting", "requested"}
+               and str(row.get("databaseId")) != own_id]
+    if waiting:
+        print(f"CHAIN TR={now.isoformat(timespec='seconds')} result=PENDING_RUN_EXISTS "
+              f"run_id={waiting[0].get('databaseId')} end_reason={end_reason}", flush=True)
+        return
     marker = f"[chain:{target.isoformat()}:"
     count = sum(1 for row in runs if isinstance(row, dict) and marker in str(row.get("displayTitle") or ""))
     if count >= MAX_DAILY_CHAIN_LINKS:
@@ -604,10 +700,10 @@ def dispatch_chain_if_needed(target: date, schedules: dict, end_reason: str) -> 
         raise CollectorError(f"CHAIN_GH_UNAVAILABLE:{type(exc).__name__}") from None
     if result.returncode:
         raise CollectorError(f"CHAIN_DISPATCH_FAILED:{result.stderr.strip()[:200]}")
-    key = pending[0][0]
+    first = f"{pending[0][0][0]}-{pending[0][0][1]}" if pending else "YOK"
     print(f"CHAIN TR={datetime.now(TZ).isoformat(timespec='seconds')} result=DISPATCHED "
           f"date={target.isoformat()} depth={depth} unstarted={len(pending)} "
-          f"first={key[0]}-{key[1]}", flush=True)
+          f"first={first} end_reason={end_reason}", flush=True)
 
 def load_program_for_keys(
     program_base: str, target: date, market_keys: set[tuple[str, int]]
@@ -658,6 +754,19 @@ def existing_keys(path: Path, target: date) -> set[tuple[str, str, int, str]]:
             except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                 continue
     return keys
+
+
+def existing_payload_ids(path: Path) -> dict[tuple[str, int], str]:
+    """Last written payload generation time per race, so one payload never fills two buckets."""
+    last: dict[tuple[str, int], str] = {}
+    for item in live_analysis.read_jsonl(path):
+        generated = item.get("payload_generated_at_tr")
+        try:
+            if generated:
+                last[(str(item["hipodrom_key"]), int(item["kosu_no"]))] = str(generated)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return last
 
 
 def write_heartbeat(path: Path, payload: dict) -> None:
@@ -798,6 +907,7 @@ def collect_loop(data_dir: Path) -> int:
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     jsonl_path.touch(exist_ok=True)
     seen = existing_keys(jsonl_path, target)
+    last_payload = existing_payload_ids(jsonl_path)
     signal_path = data_dir / "signals" / f"{target.isoformat()}.jsonl"
     paper_path = data_dir / "rapor" / "KAGIT_TAKIP.md"
     signal_path.parent.mkdir(parents=True, exist_ok=True)
@@ -824,7 +934,9 @@ def collect_loop(data_dir: Path) -> int:
     logged_skips: set[tuple[tuple[str, int], str, str]] = set()
     last_program_probe = 0.0
     probe_keys = {(track, 0) for track in HIPODROMES}
-    schedules.update(load_program_for_keys(program_base, target, probe_keys))
+    schedules.update(with_network_retries(
+        "official-program.csv", lambda: load_program_for_keys(program_base, target, probe_keys)
+    ))
     frozen_snapshots = {}
     for saved in signal_rows:
         if saved.get("kind") == "AGF_FREEZE":
@@ -835,13 +947,19 @@ def collect_loop(data_dir: Path) -> int:
             if frozen is not None:
                 item["frozen_agf"] = frozen
     last_program_probe = time.monotonic()
-    print(f"PROGRAM TR={datetime.now(TZ).isoformat(timespec='seconds')} OFFICIAL_RACES={len(schedules)}", flush=True)
+    window = day_window(target, schedules)
+    print(f"PROGRAM TR={datetime.now(TZ).isoformat(timespec='seconds')} OFFICIAL_RACES={len(schedules)} "
+          f"WINDOW_START={window[0].isoformat() if window else 'YOK'} "
+          f"WINDOW_END={window[1].isoformat() if window else 'YOK'}", flush=True)
     heartbeat = {
         "source": "GHA_COLLECTOR",
         "date": target.isoformat(),
         "collector_version": VERSION,
         "started_at_tr": datetime.now(TZ).isoformat(),
         "updated_at_tr": datetime.now(TZ).isoformat(),
+        "window_start_tr": window[0].isoformat() if window else None,
+        "window_end_tr": window[1].isoformat() if window else None,
+        "chain_depth": os.environ.get("CHAIN_DEPTH") or "0",
         "run_id": os.environ.get("GITHUB_RUN_ID"),
         "status": "RUNNING",
         "cycles": 0,
@@ -859,7 +977,19 @@ def collect_loop(data_dir: Path) -> int:
     try:
         while True:
             if time.monotonic() - started >= MAX_RUNTIME_SECONDS:
-                end_reason = "MAX_RUNTIME_340M"
+                end_reason = MAX_RUNTIME_REASON
+                break
+            now = datetime.now(TZ)
+            window = day_window(target, schedules)
+            if window:
+                heartbeat.update(window_start_tr=window[0].isoformat(), window_end_tr=window[1].isoformat())
+            if window and now >= window[1]:
+                end_reason = "WINDOW_END"
+                break
+            runtime_left = MAX_RUNTIME_SECONDS - (time.monotonic() - started)
+            if (window and now.hour < DAILY_START_HOUR_TR and now < window[0]
+                    and (window[0] - now).total_seconds() > runtime_left):
+                end_reason = "BEFORE_DAILY_START"
                 break
             cycle_start = time.monotonic()
             cycle_no += 1
@@ -980,7 +1110,7 @@ def collect_loop(data_dir: Path) -> int:
                 runtime_left = max(0.0, MAX_RUNTIME_SECONDS - (time.monotonic() - started))
                 delay = min(delay, PUSH_INTERVAL_SECONDS, runtime_left)
                 if delay <= 0:
-                    end_reason = "MAX_RUNTIME_340M"
+                    end_reason = MAX_RUNTIME_REASON
                     break
                 heartbeat.update(updated_at_tr=now.isoformat(), cycles=cycle_no,
                                  status="WAITING_FOR_RACES", next_race=next_name,
@@ -1088,7 +1218,7 @@ def collect_loop(data_dir: Path) -> int:
                     runtime_left = max(0.0, MAX_RUNTIME_SECONDS - (time.monotonic() - started))
                     delay = min(delay, PUSH_INTERVAL_SECONDS, runtime_left)
                     if delay <= 0:
-                        end_reason = "MAX_RUNTIME_340M"
+                        end_reason = MAX_RUNTIME_REASON
                         break
                     heartbeat.update(updated_at_tr=now.isoformat(), cycles=cycle_no,
                                      status="WAITING_FOR_RACES", race_count=0,
@@ -1128,7 +1258,7 @@ def collect_loop(data_dir: Path) -> int:
                     )
                     elapsed = time.monotonic() - started
                     if elapsed >= MAX_RUNTIME_SECONDS:
-                        end_reason = "MAX_RUNTIME_340M"
+                        end_reason = MAX_RUNTIME_REASON
                         break
                     if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
                         if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
@@ -1191,7 +1321,7 @@ def collect_loop(data_dir: Path) -> int:
                         remaining = max(0.0, MAX_RUNTIME_SECONDS - (time.monotonic() - started))
                         delay = min(until - EARLY_START_BUFFER_SECONDS, PUSH_INTERVAL_SECONDS, remaining)
                         if delay <= 0:
-                            end_reason = "MAX_RUNTIME_340M"
+                            end_reason = MAX_RUNTIME_REASON
                             break
                         heartbeat.update(updated_at_tr=datetime.now(TZ).isoformat(), cycles=cycle_no,
                                          status="WAITING_FOR_FIRST_WINDOW", race_count=race_count,
@@ -1215,6 +1345,14 @@ def collect_loop(data_dir: Path) -> int:
                     schedule = schedules.get(race_key)
                     raw_diff = find_timestamp_diff(run_value)
                     diff = diff_seconds(raw_diff)
+                    # Bucket timing comes only from the official program post time (TR).
+                    planned = official_seconds_to_start(target, schedule, datetime.now(TZ))
+                    if planned is None:
+                        log_skip(race_key, "UNKNOWN", "PROGRAM_TIME_MISSING", logged=logged_skips)
+                        continue
+                    if planned < -120:
+                        log_skip(race_key, "NONE", "POST_TIME_PASSED", "OFFICIAL_PROGRAM", logged_skips)
+                        continue
                     race_raw = None
                     headers: dict[str, str] = {}
                     status: int | str = "NO_TOKEN"
@@ -1229,8 +1367,8 @@ def collect_loop(data_dir: Path) -> int:
                                 lambda: get_json(url, allow_404=True),
                             )
                         except NetworkRetriesExhausted as exc:
-                            failed = choose_bucket(diff)
-                            nearest = nearest_bucket(diff)
+                            failed = choose_bucket(planned)
+                            nearest = nearest_bucket(planned)
                             bucket_name = failed[0] if failed else (nearest[0] if nearest else "UNKNOWN")
                             log_skip(race_key, bucket_name, "NET_FAIL",
                                      f"ATTEMPTS=4 ERROR={exc}", logged_skips)
@@ -1241,13 +1379,13 @@ def collect_loop(data_dir: Path) -> int:
                             if message.startswith(("INVALID_JSON:", "INVALID_JSON_ROOT:")):
                                 status = "INVALID_JSON"
                             else:
-                                failed = choose_bucket(diff)
-                                nearest = nearest_bucket(diff)
+                                failed = choose_bucket(planned)
+                                nearest = nearest_bucket(planned)
                                 log_skip(race_key, failed[0] if failed else (nearest[0] if nearest else "UNKNOWN"),
                                          "MARKET_REQUEST_FAILED", f"ERROR={message}", logged_skips)
                                 raise
                         if status == 403:
-                            failed = choose_bucket(diff)
+                            failed = choose_bucket(planned)
                             log_skip(race_key, failed[0] if failed else "UNKNOWN", "HTTP_403", logged=logged_skips)
                             raise CollectorError(f"HTTP_403:race-market:{track}-{race_no}")
                         if status not in (200, 404, "INVALID_JSON"):
@@ -1260,16 +1398,30 @@ def collect_loop(data_dir: Path) -> int:
                             if candidate_diff is not None:
                                 raw_diff = candidate_diff
                                 diff = diff_seconds(candidate_diff)
-                    print(f"RACE TR={datetime.now(TZ).isoformat(timespec='seconds')} "
+                    fetched_at = datetime.now(TZ)
+                    seconds = official_seconds_to_start(target, schedule, fetched_at)
+                    if race_raw is not None:
+                        freshness, payload_age, payload_generated = payload_freshness(
+                            market_meta.get("timestamp"), diff, fetched_at)
+                    else:
+                        freshness, payload_age, payload_generated = "NO_PAYLOAD", None, None
+                    print(f"RACE TR={fetched_at.isoformat(timespec='seconds')} "
                           f"RACE={race_key[0]}-{race_key[1]} HTTP={status} "
-                          f"timestampDiff={json.dumps(raw_diff, ensure_ascii=False)} diff_seconds={diff}",
+                          f"timestampDiff={json.dumps(raw_diff, ensure_ascii=False)} diff_seconds={diff} "
+                          f"official_seconds={round(seconds)} payload={freshness} "
+                          f"payload_age={round(payload_age) if payload_age is not None else 'YOK'}",
                           flush=True)
-                    if diff is not None and diff < -120:
-                        log_skip(race_key, "NONE", "POST_TIME_PASSED", "POST_WINDOW_EXPIRED",
+                    if seconds < -120:
+                        log_skip(race_key, "NONE", "POST_TIME_PASSED", "OFFICIAL_PROGRAM", logged_skips)
+                        continue
+                    if seconds >= 0:
+                        timestamps.append((seconds, race_key, raw_diff))
+                    if freshness in {"STALE_PAYLOAD", "PAYLOAD_TIME_UNKNOWN"}:
+                        nearest = nearest_bucket(seconds)
+                        log_skip(race_key, nearest[0] if nearest else "NONE", freshness,
+                                 f"PAYLOAD_AGE={round(payload_age) if payload_age is not None else 'YOK'}",
                                  logged_skips)
                         continue
-                    if diff is not None and diff >= 0:
-                        timestamps.append((diff, race_key, raw_diff))
                     market = parse_ganyan(race_raw) if race_raw is not None else None
                     schedule = schedules.get(race_key) or {}
                     odds_now = {int(n): float(v["ganyan"]) for n, v in (market or {}).items()
@@ -1290,7 +1442,7 @@ def collect_loop(data_dir: Path) -> int:
                                 and isinstance(r.get("seconds_to_start"), (int, float))
                                 and 180 <= r["seconds_to_start"] <= 330]
                     late_money = []
-                    if 30 <= (diff or -999) <= 90 and prior_t5:
+                    if 30 <= seconds <= 90 and prior_t5:
                         base_sample = min(prior_t5, key=lambda r: abs(r["seconds_to_start"] - 300))
                         base_pg = {int(r["at_no"]): r.get("p_g") for r in
                                    (base_sample.get("analysis") or {}).get("runners", [])}
@@ -1316,7 +1468,7 @@ def collect_loop(data_dir: Path) -> int:
                                        and isinstance(r.get("seconds_to_start"), (int, float))
                                        and 0 < r["seconds_to_start"] <= 90]
                     close_movement = {}
-                    if -120 <= (diff or 1) <= 0 and close_reference:
+                    if -120 <= seconds <= 0 and close_reference:
                         ref = min(close_reference, key=lambda r: r["seconds_to_start"])
                         ref_pg = {int(r["at_no"]): r.get("p_g") for r in
                                   (ref.get("analysis") or {}).get("runners", [])}
@@ -1326,7 +1478,9 @@ def collect_loop(data_dir: Path) -> int:
                     sample = {
                         "kind": "MARKET_SAMPLE", "source": "GHA_COLLECTOR",
                         "date": target.isoformat(), "hipodrom_key": race_key[0], "kosu_no": race_key[1],
-                        "captured_at_tr": sample_at.isoformat(), "seconds_to_start": diff,
+                        "captured_at_tr": sample_at.isoformat(), "seconds_to_start": seconds,
+                        "seconds_to_start_source": "OFFICIAL_PROGRAM", "timestampDiff_seconds": diff,
+                        "payload_generated_at_tr": payload_generated.isoformat() if payload_generated else None,
                         "post_time": schedule.get("post_time"), "schedule": {
                             "post_time": schedule.get("post_time"),
                             "expected_buckets": len(BUCKET_OFFSETS),
@@ -1344,7 +1498,7 @@ def collect_loop(data_dir: Path) -> int:
                     }
                     live_analysis.append_jsonl(signal_path, sample)
                     signal_rows.append(sample)
-                    if diff is not None and 60 <= diff <= 180:
+                    if 60 <= seconds <= 180:
                         for runner in analysis.get("runners", []):
                             if not runner.get("value_signal"):
                                 continue
@@ -1366,10 +1520,10 @@ def collect_loop(data_dir: Path) -> int:
                             paper_signal_keys.add(paper_key)
                     previous_odds[race_key] = odds_now
                     topic = os.environ.get("NTFY_TOPIC", "").strip()
-                    if topic and diff is not None and diff > 0:
+                    if topic and seconds > 0:
                         for event, threshold in (("T-25", 1500), ("T-5", 300), ("T-1", 60)):
                             cadence = 60 if threshold == 1500 else (10 if threshold == 300 else 5)
-                            if threshold - cadence * 1.5 < diff <= threshold:
+                            if threshold - cadence * 1.5 < seconds <= threshold:
                                 event_key = f"{target.isoformat()}:{race_key[0]}:{race_key[1]}:{event}"
                                 if event_key not in sent_notifications:
                                     evs = [r for r in analysis.get("runners", []) if r.get("value_signal")]
@@ -1391,10 +1545,10 @@ def collect_loop(data_dir: Path) -> int:
                                         print(f"NTFY_FAIL TR={datetime.now(TZ).isoformat(timespec='seconds')} "
                                               f"EVENT={event} RACE={race_key[0]}-{race_key[1]} "
                                               f"ERROR={type(exc).__name__}", flush=True)
-                    nearest = nearest_bucket(diff)
-                    choice = choose_bucket(diff)
+                    nearest = nearest_bucket(seconds)
+                    choice = choose_bucket(seconds)
                     if choice is None:
-                        if diff is not None and diff <= 0:
+                        if seconds <= 0:
                             log_skip(race_key, "NONE", "POST_TIME_PASSED", logged=logged_skips)
                         elif nearest:
                             log_skip(race_key, nearest[0], "OUTSIDE_TOLERANCE",
@@ -1406,6 +1560,11 @@ def collect_loop(data_dir: Path) -> int:
                     record_key = (target.isoformat(), race_key[0], race_key[1], bucket)
                     if record_key in seen:
                         log_skip(race_key, bucket, "ALREADY_WRITTEN", logged=logged_skips)
+                        continue
+                    payload_id = payload_generated.isoformat() if payload_generated else None
+                    if payload_id and last_payload.get(race_key) == payload_id:
+                        log_skip(race_key, bucket, "DUPLICATE_PAYLOAD",
+                                 f"PAYLOAD_GENERATED={payload_id}", logged_skips)
                         continue
 
                     official = set(schedule.get("at_nos", set())) if schedule else set()
@@ -1432,14 +1591,23 @@ def collect_loop(data_dir: Path) -> int:
                             runners.append({"at_no": at_no, "ganyan_muhtemel": value["ganyan"],
                                             "favori": value["favori"], "market_status": "PRICED"})
                     captured_at = datetime.now(TZ)
+                    source_stamp = epoch_to_tr(market_meta.get("timestamp"))
                     row = {
-                        "schema_version": 3, "source": "GHA_COLLECTOR", "date": target.isoformat(),
+                        "schema_version": 4, "source": "GHA_COLLECTOR", "date": target.isoformat(),
                         "hipodrom_key": race_key[0], "kosu_no": race_key[1], "bucket": bucket,
                         "bucket_target_seconds_to_start": BUCKET_OFFSETS[bucket],
                         "actual_seconds_to_start": seconds_to_start, "bucket_delta_seconds": bucket_delta,
+                        "seconds_to_start_source": "OFFICIAL_PROGRAM",
+                        "official_post_time_tr": race_datetime(target, schedule.get("post_time")).isoformat(),
+                        "fetched_at_tr": fetched_at.isoformat(),
                         "timestampDiff_raw": raw_diff, "timestampDiff_seconds": diff,
                         "captured_at_tr": captured_at.isoformat(), "source_timestamp": market_meta.get("timestamp"),
-                        "source_last_modified": headers.get("last-modified"), "collector_version": VERSION,
+                        "source_timestamp_tr": source_stamp.isoformat() if source_stamp else None,
+                        "payload_generated_at_tr": payload_id,
+                        "payload_age_seconds": round(payload_age, 1) if payload_age is not None else None,
+                        "source_last_modified": headers.get("last-modified"),
+                        "source_last_modified_tr": http_date_to_tr(headers.get("last-modified")),
+                        "collector_version": VERSION,
                         "record_status": record_status, "market_http_status": status,
                         "unexpected_market_at_nos": sorted(set(market or {}) - official) if official else [],
                         "runners": runners,
@@ -1448,6 +1616,8 @@ def collect_loop(data_dir: Path) -> int:
                     with jsonl_path.open("a", encoding="utf-8", newline="\n") as output:
                         output.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                     seen.add(record_key)
+                    if payload_id:
+                        last_payload[race_key] = payload_id
                     live_analysis.append_jsonl(signal_path, {
                         "kind": "BUCKET_CAPTURE", "date": target.isoformat(),
                         "hipodrom_key": race_key[0], "kosu_no": race_key[1],
@@ -1531,7 +1701,7 @@ def collect_loop(data_dir: Path) -> int:
 
             elapsed = time.monotonic() - started
             if elapsed >= MAX_RUNTIME_SECONDS:
-                end_reason = "MAX_RUNTIME_340M"
+                end_reason = MAX_RUNTIME_REASON
                 break
             if time.monotonic() - last_push >= PUSH_INTERVAL_SECONDS:
                 if not push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules):
@@ -1549,22 +1719,28 @@ def collect_loop(data_dir: Path) -> int:
     finally:
         heartbeat.update(
             updated_at_tr=datetime.now(TZ).isoformat(),
-            status="ERROR" if end_reason not in {"RUNNING", "RUNS_EMPTY", "LAST_RACE_STARTED", "MAX_RUNTIME_340M"} else "FINISHED",
+            status="ERROR" if end_reason not in OK_REASONS | {"RUNNING"} else "FINISHED",
             written_buckets=written_total,
             end_reason=end_reason,
         )
         write_heartbeat(heartbeat_path, heartbeat)
         final_push_ok = push_data(data_dir, jsonl_path, heartbeat_path, result_path, target, schedules)
-        if not final_push_ok and end_reason in {"RUNS_EMPTY", "LAST_RACE_STARTED", "MAX_RUNTIME_340M"}:
+        if not final_push_ok and end_reason in OK_REASONS:
             end_reason = "GIT_PUSH_FAILED"
         print(
             f"END TR={datetime.now(TZ).isoformat(timespec='seconds')} "
             f"reason={end_reason} cycles={cycle_no} written={written_total}",
             flush=True,
         )
-    if final_push_ok and end_reason == "MAX_RUNTIME_340M":
+    # Chain on max runtime and on errors while the window is still open (bounded by
+    # MAX_DAILY_CHAIN_LINKS), so a crash no longer ends the day's coverage.
+    try:
         dispatch_chain_if_needed(target, schedules, end_reason)
-    if end_reason not in {"RUNS_EMPTY", "LAST_RACE_STARTED", "MAX_RUNTIME_340M"}:
+    except CollectorError as exc:
+        if end_reason in OK_REASONS:
+            raise
+        print(f"CHAIN TR={datetime.now(TZ).isoformat(timespec='seconds')} result=FAILED error={exc}", flush=True)
+    if end_reason not in OK_REASONS:
         raise CollectorError(end_reason)
     if not final_push_ok:
         raise CollectorError("GIT_PUSH_FAILED")
