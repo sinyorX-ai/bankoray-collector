@@ -684,14 +684,11 @@ def push_data(data_dir: Path, jsonl_path: Path, heartbeat_path: Path, result_pat
     signal_path = data_dir / "signals" / f"{target.isoformat()}.jsonl"
     paper_path = data_dir / "rapor" / "KAGIT_TAKIP.md"
     live_analysis.render_paper_report(signal_path, paper_path, target, schedules)
-    rel_jsonl = jsonl_path.relative_to(data_dir).as_posix()
-    rel_heartbeat = heartbeat_path.relative_to(data_dir).as_posix()
-    rel_result = result_path.relative_to(data_dir).as_posix()
-    rel_report = report_path.relative_to(data_dir).as_posix()
-    rel_signal = signal_path.relative_to(data_dir).as_posix()
-    rel_paper = paper_path.relative_to(data_dir).as_posix()
-    added = git_run(data_dir, ["add", "--all", "--", rel_jsonl, rel_heartbeat, rel_result,
-                               rel_report, rel_signal, rel_paper])
+    candidates = (jsonl_path, heartbeat_path, result_path, report_path, signal_path, paper_path)
+    paths = [path.relative_to(data_dir).as_posix() for path in candidates if path.is_file()]
+    if not paths:
+        return True
+    added = git_run(data_dir, ["add", "--all", "--", *paths])
     if added.returncode != 0:
         print(f"GIT_ADD_ERROR rc={added.returncode} detail={added.stderr.strip()}", flush=True)
         return False
