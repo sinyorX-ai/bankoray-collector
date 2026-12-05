@@ -578,8 +578,10 @@ def official_result_rows(body: bytes, target: date, track: str, program: dict | 
                          "ganyan_final": decimal_or_none(cell("ganyan"))})
             continue
         for cell_text in cells:
-            for piece in PAYOUT_SPLIT.split(cell_text):
-                match = PAYOUT_CELL.match(normalize(piece))
+            # "[(10)SİNDELHÖYÜK,(7)İNEGÖL,] eküridir.GANYAN(4) :11,70 TL, ..." -> drop the stable note.
+            text = re.sub(r"^.*EKURIDIR\.\s*", "", normalize(cell_text))
+            for piece in PAYOUT_SPLIT.split(text):
+                match = PAYOUT_CELL.match(piece)
                 if match is None:
                     continue
                 label = re.sub(r"^\d+\s*\.?\s*", "", " ".join(match[1].split()))
