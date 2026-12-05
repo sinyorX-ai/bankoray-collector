@@ -469,7 +469,10 @@ def payload_freshness(source_timestamp: object, diff: float | None,
 POOL_LABELS = {
     "IKILI": "ikili", "SIRALI IKILI": "sirali_ikili",
     "CIFTE": "cifte", "UCLU BAHIS": "uclu",
+    "GANYAN": "ganyan", "PLASE": "plase",
 }
+# Equipment/apprentice tags appended to horse names in program and result CSVs.
+NAME_TAGS = {"KG", "DB", "SK", "K", "GKR", "SKG", "OG", "KMR", "T", "BB", "YP", "DS", "AP", "GK", "ST"}
 
 
 def parse_pair_pools(meta: dict) -> dict:
@@ -488,69 +491,120 @@ def parse_pair_pools(meta: dict) -> dict:
 
 
 PAYOUT_CELL = re.compile(
-    r"^\s*(SIRALI\s+IKILI|IKILI|(?:\d+\s*\.?\s*)?CIFTE|UCLU\s+BAHIS)"
+    r"^\s*(SIRALI\s+IKILI|IKILI|(?:\d+\s*\.?\s*)?CIFTE|UCLU\s+BAHIS|GANYAN|PLASE)"
     r"\s*\(([^)]+)\)\s*[:=]?\s*([\d.]+,\d{2}|\d+(?:\.\d{2})?)",
     re.IGNORECASE,
 )
+# "GANYAN(2) :3,80 TL, \u0130K\u0130L\u0130(2/5) :18,15 TL, \u00dc\u00c7L\u00dc BAH\u0130S(2/5/6) :1.475,20 TL" is one cell.
+PAYOUT_SPLIT = re.compile(r",\s+(?=[^\d\s])")
 
 
-def official_result_rows(body: bytes, target: date, track: str) -> list[dict]:
+def horse_name_key(raw: object) -> str:
+    text = re.sub(r"\(.*?\)", " ", normalize(raw))
+    tokens = re.findall(r"[A-Z0-9']+", text)
+    while len(tokens) > 1 and tokens[-1] in NAME_TAGS:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def decimal_or_none(raw: object) -> float | None:
+    try:
+        value = float(str(raw).strip().replace(".", "").replace(",", ".")) if "," in str(raw) \
+            else float(str(raw).strip())
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def official_result_rows(body: bytes, target: date, track: str, program: dict | None = None) -> list[dict]:
+    """Parse the official medya-cdn GunlukYarisSonuclari CSV.
+
+    Verified format (04/12/2026 Antalya, \u0130zmir): first line "<City>;(N. Yar\u0131\u015f G\u00fcn\u00fc);dd/mm/yyyy";
+    per race a "N. Kosu : HH.MM" header, an "At No;At \u0130smi;...;Derece;Ganyan;Fark" table whose
+    rows are in finishing order (first column = finishing position, not the program number),
+    and one payout cell. The program number comes from the official program CSV by horse
+    name and is cross-checked against the GANYAN(n) payout of the winner.
+    """
     try:
         decoded = body.decode("utf-8-sig")
     except UnicodeDecodeError:
         decoded = body.decode("cp1254")
     lines = decoded.splitlines()
-    if not lines or target.strftime("%d.%m.%Y") not in lines[0]:
+    if not lines:
         return []
-    if not any(normalize(city) in normalize(lines[0]) for city in HIPODROMES[track]):
+    head = next(csv.reader([lines[0]], delimiter=";"))
+    if len(head) < 3 or parse_date(head[2]) != target.isoformat():
         return []
+    if not any(normalize(city) == normalize(head[0]) for city in HIPODROMES[track]):
+        return []
+
+    names_by_race: dict[int, dict[str, int]] = {}
+    for (program_track, race_no), item in (program or {}).items():
+        if program_track == track:
+            names_by_race[race_no] = {horse_name_key(v.get("name")): int(n)
+                                      for n, v in item.get("runners", {}).items()}
 
     rows = []
     race = None
-    finish = 0
-    number_column = odds_column = None
-    used = set()
-    for cells in csv.reader(lines, delimiter=";"):
+    columns: dict[str, int] | None = None
+    for cells in csv.reader(lines[1:], delimiter=";"):
         if not cells:
             continue
         first = cells[0].strip()
         header = RACE_HEADER.match(first.lstrip("\ufeff"))
         if header:
             race = int(header[1])
-            finish = 0
-            number_column = odds_column = None
-            used = set()
+            columns = None
             continue
         if race is None:
             continue
         labels = [normalize(cell) for cell in cells]
         if "AT NO" in labels and ("AT ISMI" in labels or "AT ADI" in labels):
-            number_column = labels.index("AT NO")
-            odds_column = labels.index("GANYAN") if "GANYAN" in labels else None
+            columns = {"name": labels.index("AT ISMI") if "AT ISMI" in labels else labels.index("AT ADI")}
+            for key, label in (("ganyan", "GANYAN"), ("time", "DERECE")):
+                if label in labels:
+                    columns[key] = labels.index(label)
             continue
-        if number_column is not None and len(cells) > number_column:
-            number = cells[number_column].strip()
-            if number.isdecimal() and int(number) > 0 and int(number) not in used:
-                if any("KOSMAZ" in label or "KOSMADI" in label for label in labels):
+        if columns is not None and first.isdecimal():
+            if any("KOSMAZ" in label or "KOSMADI" in label for label in labels):
+                continue
+            cell = lambda key: cells[columns[key]].strip() if key in columns and columns[key] < len(cells) else ""
+            name = cell("name")
+            at_no = names_by_race.get(race, {}).get(horse_name_key(name))
+            rows.append({"kosu_no": race, "at_no": at_no, "finish_order": int(first),
+                         "horse_name": name, "finish_time": cell("time") or None,
+                         "result_status": "PARSED" if at_no is not None else "AT_NO_UNRESOLVED",
+                         "at_no_source": "PROGRAM_NAME_JOIN" if at_no is not None else None,
+                         "ganyan_final": decimal_or_none(cell("ganyan"))})
+            continue
+        for cell_text in cells:
+            for piece in PAYOUT_SPLIT.split(cell_text):
+                match = PAYOUT_CELL.match(normalize(piece))
+                if match is None:
                     continue
-                finish += 1
-                used.add(int(number))
-                rows.append({"kosu_no": race, "at_no": int(number),
-                             "finish_order": finish, "result_status": "PARSED",
-                             "ganyan_final": cells[odds_column].strip() or None
-                             if odds_column is not None and odds_column < len(cells) else None})
-                continue
-        for cell in cells:
-            match = PAYOUT_CELL.match(normalize(cell))
-            if match is None:
-                continue
-            label = re.sub(r"^\d+\s*\.?\s*", "", " ".join(match[1].split()))
-            amount = match[3]
-            if "," in amount:
-                amount = amount.replace(".", "").replace(",", ".")
-            rows.append({"kosu_no": race, "result_status": "PAYOUT",
-                         "pool": POOL_LABELS[label], "combination": match[2],
-                         "payout": amount, "official_label": cell.strip()})
+                label = re.sub(r"^\d+\s*\.?\s*", "", " ".join(match[1].split()))
+                amount = match[3]
+                if "," in amount:
+                    amount = amount.replace(".", "").replace(",", ".")
+                rows.append({"kosu_no": race, "result_status": "PAYOUT",
+                             "pool": POOL_LABELS[label], "combination": match[2],
+                             "payout": amount, "official_label": piece.strip()})
+
+    # Cross-check: the winner's program number must equal the GANYAN(n) payout number.
+    for race_no in sorted({row["kosu_no"] for row in rows}):
+        ganyan = [row["combination"].strip() for row in rows
+                  if row["kosu_no"] == race_no and row.get("pool") == "ganyan"]
+        winners = [row for row in rows if row["kosu_no"] == race_no and row.get("finish_order") == 1]
+        if not ganyan or not winners or not ganyan[0].isdigit():
+            continue
+        paid = int(ganyan[0])
+        for winner in winners:
+            if winner["at_no"] is None:
+                winner.update(at_no=paid, result_status="PARSED", at_no_source="GANYAN_PAYOUT")
+            elif winner["at_no"] != paid:
+                for row in rows:
+                    if row["kosu_no"] == race_no and row.get("finish_order") is not None:
+                        row["result_status"] = "AT_NO_MISMATCH"
     return rows
 
 
@@ -573,12 +627,12 @@ def collect_official_results(program_base, target, schedules, path, seen, next_p
                 if status != 200:
                     print(f"RESULT_CSV TRACK={track} HTTP={status}", flush=True)
                     break
-                rows = official_result_rows(body, target, track)
+                rows = official_result_rows(body, target, track, schedules)
             except (CollectorError, UnicodeError, csv.Error) as exc:
                 print(f"RESULT_CSV TRACK={track} ERROR={type(exc).__name__}", flush=True)
                 break
-            if not rows:
-                print(f"RESULT_CSV TRACK={track} STATUS=FORMAT_UNVERIFIED", flush=True)
+            if not any(row.get("result_status") == "PARSED" for row in rows):
+                print(f"RESULT_CSV TRACK={track} STATUS=FORMAT_UNVERIFIED ROWS={len(rows)}", flush=True)
                 continue
             digest = hashlib.sha256(body).hexdigest()
             if (track, digest) in seen:

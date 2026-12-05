@@ -52,20 +52,24 @@ def main() -> int:
                 break
             path = args.out / f"result_{probe_day:%Y%m%d}_{track}.csv"
             path.write_bytes(body)
-            rows = run_loop.official_result_rows(body, probe_day, track)
+            program_status, program_body, _ = run_loop.get_bytes(run_loop.csv_url(base, probe_day, city))
+            if program_status == 200:
+                (args.out / f"program_{probe_day:%Y%m%d}_{track}.csv").write_bytes(program_body)
+            rows = run_loop.official_result_rows(body, probe_day, track, probe_schedules)
+            statuses = {}
+            for r in rows:
+                statuses[r["result_status"]] = statuses.get(r["result_status"], 0) + 1
             finishers = [r for r in rows if r.get("result_status") == "PARSED"]
-            payouts = [r for r in rows if r.get("result_status") == "PAYOUT"]
             races = sorted({r["kosu_no"] for r in finishers})
             print(f"RESULT_PARSE track={track} status={'PARSED' if finishers else 'FORMAT_UNVERIFIED'} "
-                  f"finish_rows={len(finishers)} payout_rows={len(payouts)} races={races}")
-            for r in finishers[:3]:
-                print(f"  SAMPLE {r}")
-            try:
-                text = body.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = body.decode("cp1254")
-            for index, line in enumerate(text.splitlines()[:40]):
-                print(f"  RAW[{index:02d}] {line}")
+                  f"counts={statuses} races={races}")
+            for race_no in sorted({r["kosu_no"] for r in rows}):
+                top = sorted((r for r in rows if r["kosu_no"] == race_no and r.get("finish_order")),
+                             key=lambda r: r["finish_order"])[:3]
+                paid = next((r["combination"] for r in rows if r["kosu_no"] == race_no
+                             and r.get("pool") == "ganyan"), None)
+                print(f"  RACE {track}-{race_no} ganyan_paid={paid} top3=" +
+                      ",".join(f"{r['finish_order']}:{r['at_no']}:{r['result_status']}" for r in top))
             break
 
     schedules = run_loop.load_program_for_keys(base, today, {(t, 0) for t in run_loop.HIPODROMES})
