@@ -21,10 +21,10 @@ def tr(hour, minute, second=0, day=DAY):
 
 
 class WindowTests(unittest.TestCase):
-    def test_window_is_first_post_minus_60_to_last_post_plus_30(self):
+    def test_window_is_first_post_minus_60_to_last_post_plus_45(self):
         schedules = {("ANTALYA", 1): {"post_time": "15:00"}, ("IZMIR", 6): {"post_time": "20:30"},
                      ("IZMIR", 1): {"post_time": "17:45"}, ("X", 1): {}}
-        self.assertEqual(run_loop.day_window(DAY, schedules), (tr(14, 0), tr(21, 0)))
+        self.assertEqual(run_loop.day_window(DAY, schedules), (tr(14, 0), tr(21, 15)))
         self.assertIsNone(run_loop.day_window(DAY, {}))
 
     def test_runtime_is_five_and_a_half_hours(self):
@@ -42,7 +42,7 @@ class WindowTests(unittest.TestCase):
         # A crash inside the window must continue the day (4 Dec: one run only).
         self.assertIsNone(run_loop.chain_wanted(DAY, schedules, "UNEXPECTED:NameError", tr(19, 0)))
         self.assertIsNone(run_loop.chain_wanted(DAY, schedules, "GIT_PUSH_FAILED", tr(16, 50)))
-        self.assertEqual(run_loop.chain_wanted(DAY, schedules, "MAX_RUNTIME_330M", tr(21, 0)), "WINDOW_ENDED")
+        self.assertEqual(run_loop.chain_wanted(DAY, schedules, "MAX_RUNTIME_330M", tr(21, 15)), "WINDOW_ENDED")
         self.assertEqual(run_loop.chain_wanted(DAY, schedules, "WINDOW_END", tr(19, 0)), "DAY_DONE")
         self.assertEqual(run_loop.chain_wanted(DAY, schedules, "HTTP_403:checksum.json", tr(19, 0)),
                          "NON_RETRYABLE")

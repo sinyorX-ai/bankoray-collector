@@ -32,14 +32,14 @@ USER_AGENT = "BANKORAY-GHA-Collector/1.0 (automated race-market data collection)
 VERSION = "gha-jsonl-v4"
 BUCKET_OFFSETS = {f"T-{minute}": minute * 60 for minute in range(30, -1, -1)}
 BUCKET_TOLERANCE_SECONDS = 30
-RESULT_GRACE_MINUTES = 30
+RESULT_GRACE_MINUTES = 45
 POLL_SECONDS = 60
 # One chain link runs 5.5 h; the job timeout (360 min) leaves room for setup and the final push.
 MAX_RUNTIME_SECONDS = 330 * 60
 MAX_RUNTIME_REASON = "MAX_RUNTIME_330M"
 PUSH_INTERVAL_SECONDS = 10 * 60
 MIN_REQUEST_INTERVAL_SECONDS = 1.0
-# Collection window from the official program: first post - 60 min .. last post + 30 min.
+# Collection window from the official program: first post - 60 min .. last post + 45 min.
 WINDOW_LEAD_SECONDS = 60 * 60
 WINDOW_TAIL_SECONDS = RESULT_GRACE_MINUTES * 60
 EARLY_START_BUFFER_SECONDS = WINDOW_LEAD_SECONDS
@@ -411,7 +411,7 @@ def choose_bucket(seconds_to_start: float | None) -> tuple[str, int, float] | No
 
 
 def day_window(target: date, schedules: dict) -> tuple[datetime, datetime] | None:
-    """TR window from the official program: first post - 60 min, last post + 30 min."""
+    """TR window from the official program: first post - 60 min, last post + 45 min."""
     posts = [race_datetime(target, item.get("post_time")) for item in schedules.values()
              if item.get("post_time")]
     posts = [post for post in posts if post is not None]
@@ -1041,6 +1041,8 @@ def collect_loop(data_dir: Path) -> int:
             if window:
                 heartbeat.update(window_start_tr=window[0].isoformat(), window_end_tr=window[1].isoformat())
             if window and now >= window[1]:
+                collect_official_results(program_base, target, schedules, result_path,
+                                         seen_results, {})
                 end_reason = "WINDOW_END"
                 break
             runtime_left = MAX_RUNTIME_SECONDS - (time.monotonic() - started)
@@ -1753,6 +1755,8 @@ def collect_loop(data_dir: Path) -> int:
                 )
 
                 if last_times and datetime.now(TZ) >= max(last_times) + timedelta(minutes=RESULT_GRACE_MINUTES):
+                    collect_official_results(program_base, target, schedules, result_path,
+                                             seen_results, {})
                     end_reason = "LAST_RACE_STARTED"
                     break
 
