@@ -650,7 +650,7 @@ def collect_official_results(program_base, target, schedules, path, seen, next_p
             break
 
 
-def parse_ganyan(raw: dict) -> dict[int, dict] | None:
+def parse_ganyan(raw: dict, scratched: set[int] | None = None) -> dict[int, dict] | None:
     data = raw.get("data")
     meta = data.get("muhtemeller") if isinstance(data, dict) else None
     if not isinstance(meta, dict):
@@ -663,19 +663,28 @@ def parse_ganyan(raw: dict) -> dict[int, dict] | None:
     if not item or not isinstance(item.get("muhtemeller"), list):
         return None
     values: dict[int, dict] = {}
+    withdrawals: set[int] = set()
     for entry in item["muhtemeller"]:
         if not isinstance(entry, dict) or "S1" not in entry or "G" not in entry:
             return None
         try:
             at_no = int(str(entry["S1"]).strip())
-            odds = float(str(entry["G"]).strip().replace(",", "."))
+            if at_no <= 0 or at_no in values or at_no in withdrawals:
+                return None
+            price = "" if entry["G"] is None else str(entry["G"]).strip()
+            if price.upper() in {"(K)", "K", "-", ""}:
+                withdrawals.add(at_no)
+                continue
+            odds = float(price.replace(",", "."))
         except (TypeError, ValueError):
             return None
         if at_no <= 0 or not 1.0 < odds < 10000.0 or at_no in values:
             return None
         fav = entry.get("A")
         values[at_no] = {"ganyan": odds, "favori": fav if isinstance(fav, bool) else None}
-    return values or None
+    if scratched is not None:
+        scratched.update(withdrawals)
+    return values or ({} if withdrawals else None)
 
 
 def log_skip(race_key, bucket: str, reason: str, details: str = "", logged=None) -> None:
@@ -1481,7 +1490,8 @@ def collect_loop(data_dir: Path) -> int:
                                  f"PAYLOAD_AGE={round(payload_age) if payload_age is not None else 'YOK'}",
                                  logged_skips)
                         continue
-                    market = parse_ganyan(race_raw) if race_raw is not None else None
+                    scratched = set()
+                    market = parse_ganyan(race_raw, scratched) if race_raw is not None else None
                     schedule = schedules.get(race_key) or {}
                     odds_now = {int(n): float(v["ganyan"]) for n, v in (market or {}).items()
                                 if v.get("ganyan") is not None}
@@ -1634,7 +1644,7 @@ def collect_loop(data_dir: Path) -> int:
                         record_status = "EMPTY_MUHTEMEL" if not isinstance(bahisler, list) or not bahisler else "PARSE_FAIL"
                     elif not schedule or not official:
                         record_status = "PROGRAM_MISSING"
-                    elif set(market) - official:
+                    elif (set(market) | scratched) - official:
                         record_status = "PROGRAM_MISMATCH"
                     else:
                         record_status = "OK"
@@ -1643,7 +1653,7 @@ def collect_loop(data_dir: Path) -> int:
                     for at_no in numbers:
                         value = market.get(at_no) if market else None
                         if value is None:
-                            runner_status = record_status if record_status != "OK" else "MARKET_MISSING"
+                            runner_status = "KOSMAZ" if at_no in scratched else (record_status if record_status != "OK" else "MARKET_MISSING")
                             runners.append({"at_no": at_no, "ganyan_muhtemel": None,
                                             "favori": None, "market_status": runner_status})
                         else:
