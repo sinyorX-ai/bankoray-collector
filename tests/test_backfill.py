@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "collector"))
 import backfill
+import heartbeat_watch
 import raw_fetch
 import run_loop
 
@@ -93,6 +94,14 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(self.rows()[:len(old)], old)
         self.assertEqual(report["days"][DAY.isoformat()]["dead_heats"], 1)
         self.assertEqual(report["days"][DAY.isoformat()]["old_reading"], [])
+
+    def test_a_night_run_does_not_count_as_the_day_done(self):
+        beat = {"date": "2026-12-12", "end_reason": "BEFORE_DAILY_START", "updated_at_tr": "2026-12-12T04:53:26+03:00",
+                "window_start_tr": "2026-12-12T13:00:00+03:00", "window_end_tr": "2026-12-12T22:15:00+03:00"}
+        at = lambda hour: datetime(2026, 12, 12, hour, 30, tzinfo=run_loop.TZ)
+        self.assertEqual(heartbeat_watch.evaluate(beat, at(9), None)[0], "OK_DAY_DONE")
+        self.assertEqual(heartbeat_watch.evaluate(beat, at(13), None)[0], "ALERT_NOT_STARTED")
+        self.assertEqual(heartbeat_watch.evaluate(beat, at(23), None)[0], "OK_WINDOW_ENDED")
 
     def test_missing_market_prices_are_reported_never_written(self):
         report, _ = self.go()

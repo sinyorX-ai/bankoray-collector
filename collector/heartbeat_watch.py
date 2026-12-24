@@ -43,6 +43,9 @@ def evaluate(heartbeat: dict | None, now: datetime,
         end = parse_tr(heartbeat.get("window_end_tr")) or (window[1] if window else None)
         if end and now >= end:
             return "OK_WINDOW_ENDED", f"window_end_tr={end.isoformat()}"
+        if heartbeat.get("end_reason") == "BEFORE_DAILY_START" and start and now >= start:
+            # A run that came at night and left is not a day done: from 9 to 14 December this hid six empty days.
+            return "ALERT_NOT_STARTED", f"only a night run; window_start_tr={start.isoformat()}"
         if heartbeat.get("end_reason") in run_loop.DONE_REASONS:
             return "OK_DAY_DONE", f"end_reason={heartbeat.get('end_reason')}"
         updated = parse_tr(heartbeat.get("updated_at_tr"))
@@ -115,7 +118,7 @@ def main() -> int:
     if args.dry_run or not topic:
         print(f"NTFY result=SKIPPED reason={'DRY_RUN' if args.dry_run else 'NTFY_TOPIC_MISSING'}")
         return 0
-    label = "heartbeat yok" if state == "ALERT_MISSING" else "heartbeat 15 dk+ eski"
+    label = "bugün toplama başlamadı" if state in ("ALERT_MISSING", "ALERT_NOT_STARTED") else "heartbeat 15 dk+ eski"
     live_analysis.ntfy_publish(topic, f"COLLECTOR UYARI | {target.isoformat()} | {label} | {detail}")
     print("NTFY result=SENT")
     return 0
