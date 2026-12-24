@@ -1,0 +1,42 @@
+name: backfill-test
+
+# Test environment only: runs on this branch and writes to the data repository's test/arsiv branch, never main.
+on:
+  push:
+    branches: ["ci/backfill"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backfill-test
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: sinyorX-ai/bankoray-data
+          ref: test/arsiv
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          persist-credentials: true
+      - name: Raw daily files
+        env:
+          PROGRAM_CSV_BASE_URL: ${{ vars.PROGRAM_CSV_BASE_URL }}
+        run: python -X utf8 collector/raw_fetch.py --data-dir data --from 2026-12-09 --to 2026-12-14
+      - name: Save to the test branch
+        run: |
+          git -C data add ham
+          git -C data diff --cached --quiet && exit 0
+          git -C data -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "test: raw daily files"
+          git -C data push origin HEAD:test/arsiv
