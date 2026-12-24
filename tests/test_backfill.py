@@ -1,0 +1,106 @@
+import json
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "collector"))
+import backfill
+import raw_fetch
+import run_loop
+
+FIX = ROOT / "tests" / "fixtures"
+DAY = date(2026, 12, 14)
+NOW = datetime(2026, 12, 15, 9, 0, tzinfo=run_loop.TZ)
+
+
+def source(results=True):
+    """Stands in for the network: hands out the real files of 14 December, Şanlıurfa."""
+    def fetch(base, root, day):
+        log = []
+        for kind, name in (("program", "program"), ("sonuc", "result")):
+            path = raw_fetch.raw_path(root, day, "SANLIURFA", kind)
+            if day != DAY or path.is_file() or (kind == "sonuc" and not results):
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((FIX / f"{name}_20261214_SANLIURFA.csv").read_bytes())
+            log.append({"day": day.isoformat(), "track": "SANLIURFA", "kind": kind, "source_url": "https://x/" + name})
+        return log
+    return fetch
+
+
+class BackfillTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.addCleanup(self.dir.cleanup)
+
+    def go(self, now=NOW, **kw):
+        return backfill.run("", self.root, DAY, DAY, now, fetch=source(**kw))
+
+    def rows(self):
+        path = backfill.result_path(self.root, DAY)
+        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.is_file() else []
+
+    def test_dead_heat_has_two_winners_and_no_second(self):
+        self.go()
+        race = [r for r in self.rows() if r["kosu_no"] == 2 and r.get("finish_order")]
+        self.assertEqual([r["finish_order"] for r in race][:3], [1, 1, 3])
+        self.assertTrue(all(r["result_status"] == "PARSED" for r in race))
+        self.assertEqual([bool(r.get("dead_heat")) for r in race][:3], [True, True, False])
+
+    def test_a_head_margin_is_not_a_dead_heat(self):
+        self.go()
+        race = [r["finish_order"] for r in self.rows() if r["kosu_no"] == 3 and r.get("finish_order")]
+        self.assertEqual(race, list(range(1, len(race) + 1)))
+
+    def test_every_declared_horse_is_accounted_for_and_marked_late(self):
+        report, added = self.go()
+        x = report["days"][DAY.isoformat()]
+        self.assertGreater(added, 0)
+        self.assertEqual((x["missing_results"], x["unaccounted"]), ([], []))
+        self.assertEqual(x["runners"], x["finishers"] + x["non_runners"])
+        self.assertTrue(all(r["backfilled"] and r["observed_at_tr"] == NOW.isoformat() for r in self.rows()))
+
+    def test_second_run_adds_nothing_and_repeats_no_alarm(self):
+        self.go()
+        before = self.rows()
+        report, added = self.go()
+        self.assertEqual((added, report["new"], self.rows()), (0, [], before))
+
+    def test_late_results_raise_an_alarm_then_close(self):
+        first, added = self.go(results=False)
+        self.assertEqual(added, 0)
+        self.assertTrue(any("sonucu yok" in x for x in first["new"]))
+        second, added = self.go()
+        self.assertGreater(added, 0)
+        self.assertEqual(second["days"][DAY.isoformat()]["missing_results"], [])
+
+    def test_an_older_reading_gets_a_corrected_one_beside_it(self):
+        self.go()
+        path = backfill.result_path(self.root, DAY)
+        old = [{k: v for k, v in r.items() if k not in ("untimed", "margin_to_next", "dead_heat", "backfilled")}
+               for r in self.rows() if r["result_status"] != "NON_RUNNER"]
+        for r in old:
+            if r["kosu_no"] == 2 and r.get("at_no") == 2:
+                r["finish_order"] = 2
+        path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in old), encoding="utf-8")
+        (self.root / backfill.STATUS).unlink()
+        report, added = self.go()
+        self.assertGreater(added, 0)
+        self.assertEqual(self.rows()[:len(old)], old)
+        self.assertEqual(report["days"][DAY.isoformat()]["dead_heats"], 1)
+        self.assertEqual(report["days"][DAY.isoformat()]["old_reading"], [])
+
+    def test_missing_market_prices_are_reported_never_written(self):
+        report, _ = self.go()
+        x = report["days"][DAY.isoformat()]
+        self.assertEqual(len(x["races_without_market"]), x["races"])
+        self.assertFalse(run_loop.date_paths(self.root, DAY)[0].exists())
+        self.assertTrue(any("geri alınamaz" in a for a in report["new"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -562,21 +562,28 @@ def official_result_rows(body: bytes, target: date, track: str, program: dict | 
         labels = [normalize(cell) for cell in cells]
         if "AT NO" in labels and ("AT ISMI" in labels or "AT ADI" in labels):
             columns = {"name": labels.index("AT ISMI") if "AT ISMI" in labels else labels.index("AT ADI")}
-            for key, label in (("ganyan", "GANYAN"), ("time", "DERECE")):
+            for key, label in (("ganyan", "GANYAN"), ("time", "DERECE"), ("margin", "FARK")):
                 if label in labels:
                     columns[key] = labels.index(label)
             continue
         if columns is not None and first.isdecimal():
-            if any("KOSMAZ" in label or "KOSMADI" in label for label in labels):
-                continue
+            withdrawn = any("KOSMAZ" in label or "KOSMADI" in label for label in labels)
             cell = lambda key: cells[columns[key]].strip() if key in columns and columns[key] < len(cells) else ""
             name = cell("name")
             at_no = names_by_race.get(race, {}).get(horse_name_key(name))
+            if withdrawn:
+                # Declared but did not run: kept as a fact of its own, never as a finishing position.
+                rows.append({"kosu_no": race, "at_no": at_no, "finish_order": None, "horse_name": name,
+                             "finish_time": None, "result_status": "NON_RUNNER",
+                             "at_no_source": "PROGRAM_NAME_JOIN" if at_no is not None else None})
+                continue
             rows.append({"kosu_no": race, "at_no": at_no, "finish_order": int(first),
                          "horse_name": name, "finish_time": cell("time") or None,
                          "result_status": "PARSED" if at_no is not None else "AT_NO_UNRESOLVED",
                          "at_no_source": "PROGRAM_NAME_JOIN" if at_no is not None else None,
-                         "ganyan_final": decimal_or_none(cell("ganyan"))})
+                         "ganyan_final": decimal_or_none(cell("ganyan")),
+                         "margin_to_next": cell("margin") or None,
+                         "untimed": normalize(cell("time")).startswith("DERECESIZ")})
             continue
         for cell_text in cells:
             # "[(10)SİNDELHÖYÜK,(7)İNEGÖL,] eküridir.GANYAN(4) :11,70 TL, ..." -> drop the stable note.
@@ -593,18 +600,27 @@ def official_result_rows(body: bytes, target: date, track: str, program: dict | 
                              "pool": POOL_LABELS[label], "combination": match[2],
                              "payout": amount, "official_label": piece.strip()})
 
+    # The file numbers its rows 1, 2, 3 even when two horses dead-heat ("At Ba\u015f\u0131" in Fark, equal
+    # times): both share the better position and the next horse keeps its own number (1, 1, 3).
+    placed = [row for row in rows if row.get("finish_order") is not None]
+    for above, below in zip(placed, placed[1:]):
+        if (above["kosu_no"] == below["kosu_no"] and above["finish_time"] == below["finish_time"]
+                and re.sub(r"\s+", "", normalize(above["margin_to_next"])) == "ATBASI"):
+            below["finish_order"] = above["finish_order"]
+            above["dead_heat"] = below["dead_heat"] = True
+
     # Cross-check: the winner's program number must equal the GANYAN(n) payout number.
     for race_no in sorted({row["kosu_no"] for row in rows}):
         ganyan = [row["combination"].strip() for row in rows
                   if row["kosu_no"] == race_no and row.get("pool") == "ganyan"]
         winners = [row for row in rows if row["kosu_no"] == race_no and row.get("finish_order") == 1]
-        if not ganyan or not winners or not ganyan[0].isdigit():
+        if not ganyan or not winners or not all(number.isdigit() for number in ganyan):
             continue
-        paid = int(ganyan[0])
+        paid = {int(number) for number in ganyan}
         for winner in winners:
-            if winner["at_no"] is None:
-                winner.update(at_no=paid, result_status="PARSED", at_no_source="GANYAN_PAYOUT")
-            elif winner["at_no"] != paid:
+            if winner["at_no"] is None and len(paid) == 1:
+                winner.update(at_no=min(paid), result_status="PARSED", at_no_source="GANYAN_PAYOUT")
+            elif winner["at_no"] not in paid:
                 for row in rows:
                     if row["kosu_no"] == race_no and row.get("finish_order") is not None:
                         row["result_status"] = "AT_NO_MISMATCH"
