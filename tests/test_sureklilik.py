@@ -143,7 +143,9 @@ class TimeAndStalePayloadTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def test_collect_schedule_and_concurrency(self):
         text = (ROOT / ".github" / "workflows" / "collect.yml").read_text(encoding="utf-8")
-        self.assertIn('cron: "0 7 * * *"', text)
+        # A start every two hours: GitHub delivers a scheduled run 6-11 hours late.
+        self.assertIn('cron: "23 21,23,1,3,5,7,9,11 * * *"', text)
+        self.assertLess(text.index("collector/backfill.py"), text.index("collector/run_loop.py"))
         self.assertNotIn('cron: "30 14 * * *"', text)
         self.assertIn("group: bankoray-market-collector\n", text)
         self.assertIn("cancel-in-progress: false", text)
