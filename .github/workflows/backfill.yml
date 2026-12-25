@@ -1,0 +1,52 @@
+name: close-past-gaps
+
+# Apart from the collector on purpose: reading old days takes minutes and must never delay a live price.
+# It only touches days before today, so the two never write the same file. Being hours late does no harm here.
+on:
+  schedule:
+    - cron: "37 0,4,8,12,16,20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: close-past-gaps
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: sinyorX-ai/bankoray-data
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          persist-credentials: true
+      - name: Close the gaps of past days
+        env:
+          PROGRAM_CSV_BASE_URL: ${{ vars.PROGRAM_CSV_BASE_URL }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python -X utf8 collector/backfill.py --data-dir data --notify
+      - name: Save
+        run: |
+          cd data
+          git add ham durum
+          for year in 20[0-9][0-9]; do git add "$year"; done
+          git diff --cached --quiet && exit 0
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "collector: close past gaps"
+          for attempt in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git fetch -q --unshallow origin main || git fetch -q origin main
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" rebase origin/main || exit 1
+          done
+          exit 1
