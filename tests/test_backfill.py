@@ -111,6 +111,13 @@ class BackfillTests(unittest.TestCase):
         self.assertGreater(added, 0)
         self.assertEqual(report["days"][DAY.isoformat()]["missing_results"], [])
 
+    def test_a_horse_written_twice_is_reported(self):
+        self.go()
+        path = backfill.result_path(self.root, DAY)
+        path.write_text(path.read_text(encoding="utf-8") + next(json.dumps(r) for r in self.rows() if r.get("finish_order")) + "\n",
+                        encoding="utf-8")
+        self.assertEqual(len(backfill.audit(self.root, DAY)["duplicates"]), 1)
+
     def test_missing_market_prices_are_reported_never_written(self):
         report, _ = self.go()
         x = report["days"][DAY.isoformat()]

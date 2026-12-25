@@ -57,7 +57,7 @@ def audit(root: Path, day: date) -> dict:
     declared, stored = programs(root, day), latest_rows(result_path(root, day))
     out = {"races": len(declared), "runners": sum(len(r["at_nos"]) for r in declared.values()), "finishers": 0,
            "non_runners": 0, "untimed": 0, "dead_heats": 0, "missing_results": [], "old_reading": [],
-           "unaccounted": []}
+           "unaccounted": [], "duplicates": []}
     for (track, no), race in sorted(declared.items()):
         rows = stored.get((track, no), [])
         finishers = [r for r in rows if r.get("finish_order") is not None]
@@ -65,6 +65,9 @@ def audit(root: Path, day: date) -> dict:
         out["non_runners"] += sum(r["result_status"] == "NON_RUNNER" for r in rows)
         out["untimed"] += sum(bool(r.get("untimed")) for r in finishers)
         out["dead_heats"] += any(r.get("dead_heat") for r in finishers)
+        numbers = [r.get("at_no") for r in rows if r.get("at_no") is not None]
+        if len(numbers) != len(set(numbers)):
+            out["duplicates"].append(f"{track}-{no}")
         if not any(r.get("finish_order") == 1 and r["result_status"] == "PARSED" for r in finishers):
             out["missing_results"].append(f"{track}-{no}")
         elif not any("untimed" in r for r in finishers):
@@ -114,6 +117,8 @@ def alarms(report: dict, today: date) -> list[str]:
             out.append(f"{day}: {len(x['missing_results'])} koşunun sonucu yok ({', '.join(x['missing_results'][:4])})")
         if x["unaccounted"]:
             out.append(f"{day}: {len(x['unaccounted'])} koşuda akıbeti bilinmeyen at var")
+        if x.get("duplicates"):
+            out.append(f"{day}: {len(x['duplicates'])} koşuda aynı at iki kez yazılmış")
         if x["races_without_market"]:
             out.append(f"{day}: {len(x['races_without_market'])}/{x['races']} koşunun piyasa kaydı yok, geri alınamaz")
     return out
