@@ -1,9 +1,12 @@
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "collector"))
@@ -118,12 +121,56 @@ class BackfillTests(unittest.TestCase):
                         encoding="utf-8")
         self.assertEqual(len(backfill.audit(self.root, DAY)["duplicates"]), 1)
 
+    def test_an_idle_check_writes_nothing(self):
+        self.go()
+        file = self.root / backfill.STATUS
+        before = file.read_bytes()
+        self.go(now=NOW.replace(hour=15))
+        self.assertEqual(file.read_bytes(), before)
+
     def test_missing_market_prices_are_reported_never_written(self):
         report, _ = self.go()
         x = report["days"][DAY.isoformat()]
         self.assertEqual(len(x["races_without_market"]), x["races"])
         self.assertFalse(run_loop.date_paths(self.root, DAY)[0].exists())
         self.assertTrue(any("geri alınamaz" in a for a in report["new"]))
+
+
+class TwoWriterTests(unittest.TestCase):
+    """25 December 2026: another writer pushed first and the collector's rebase had no author."""
+
+    def test_push_survives_another_writer_without_any_git_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            env = {"HOME": folder, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(root / "none"),
+                   "EMAIL": "", "PATH": os.environ["PATH"]}
+            who = ["-c", "user.name=x", "-c", "user.email=x@x"]
+            git = lambda where, *a: subprocess.run(["git", "-C", str(where), *a], check=True, capture_output=True)
+            with mock.patch.dict(os.environ, env, clear=True):
+                (root / "origin").mkdir()
+                git(root / "origin", "init", "--bare", "-b", "main")
+                git(root, "clone", str(root / "origin"), "other")
+                (root / "other" / "a").write_text("1")
+                git(root / "other", "add", "a")
+                git(root / "other", *who, "commit", "-m", "first")
+                git(root / "other", "push", "origin", "HEAD:main")
+                git(root, "clone", str(root / "origin"), "mine")
+                git(root / "mine", "config", "user.useConfigOnly", "true")
+                (root / "other" / "b").write_text("2")
+                git(root / "other", "add", "b")
+                git(root / "other", *who, "commit", "-m", "second writer")
+                git(root / "other", "push", "origin", "HEAD:main")
+                mine = root / "mine"
+                jsonl, beat = run_loop.date_paths(mine, DAY)
+                jsonl.parent.mkdir(parents=True)
+                jsonl.write_text("{}\n", encoding="utf-8")
+                with mock.patch.object(run_loop, "regenerate_report", return_value=mine / "none"), \
+                        mock.patch.object(run_loop.live_analysis, "render_paper_report"):
+                    self.assertTrue(run_loop.push_data(mine, jsonl, beat, mine / "none2", DAY, {}))
+                files = subprocess.run(["git", "-C", str(root / "origin"), "ls-tree", "-r", "--name-only", "main"],
+                                       capture_output=True, text=True).stdout
+                self.assertIn("2026/12/14.jsonl", files)
+                self.assertIn("b", files.split())
 
 
 if __name__ == "__main__":

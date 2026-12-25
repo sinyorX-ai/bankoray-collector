@@ -914,7 +914,12 @@ def push_data(data_dir: Path, jsonl_path: Path, heartbeat_path: Path, result_pat
     if fetch.returncode != 0:
         print(f"GIT_FETCH_ERROR rc={fetch.returncode} detail={fetch.stderr.strip()}", flush=True)
         return False
-    rebase = git_run(data_dir, ["pull", "--rebase", "origin", "main"])
+    # A rebase writes commits too, so it needs the same author as the commit above.
+    rebase = git_run(data_dir, [
+        "-c", "user.name=github-actions[bot]",
+        "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "pull", "--rebase", "origin", "main",
+    ])
     if rebase.returncode != 0:
         git_run(data_dir, ["rebase", "--abort"])
         print(f"GIT_REBASE_ERROR rc={rebase.returncode} detail={rebase.stderr.strip()}", flush=True)

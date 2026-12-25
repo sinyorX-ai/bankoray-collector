@@ -147,9 +147,11 @@ def run(base: str, root: Path, first: date, last: date, now: datetime, fetch=raw
     told = set(before.get("told", []))
     lines = alarms(days, now.date())
     status_file.parent.mkdir(parents=True, exist_ok=True)
-    status_file.write_text(json.dumps({"checked_at_tr": now.isoformat(timespec="seconds"), "days": {**kept, **days},
-                                       "open": lines, "told": sorted(told | set(lines))}, ensure_ascii=False, indent=1)
-                           + "\n", encoding="utf-8")
+    after = {"days": {**kept, **days}, "open": lines, "told": sorted(told | set(lines))}
+    # Nothing new, nothing written: an idle check must not push into the collector's way.
+    if {k: before.get(k) for k in after} != after:
+        status_file.write_text(json.dumps({"checked_at_tr": now.isoformat(timespec="seconds"), **after},
+                                          ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return {"days": days, "new": [x for x in lines if x not in told]}, added
 
 
