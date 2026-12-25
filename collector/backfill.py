@@ -127,7 +127,9 @@ def run(base: str, root: Path, first: date, last: date, now: datetime, fetch=raw
         if known and not any(known[k] for k in ("missing_results", "old_reading", "unaccounted")):
             days[day.isoformat()] = known
             continue
-        # A day whose results were not out yet left no result file behind, so it is asked for again here.
+        # A result file read while the day was still running is empty or partial: it is read again until it is whole.
+        for track in {x.rsplit("-", 1)[0] for x in audit(root, day)["missing_results"]}:
+            raw_fetch.raw_path(root, day, track, "sonuc").unlink(missing_ok=True)
         entries = fetch(base, root, day)
         if entries:
             index = root / "ham" / "dizin.jsonl"

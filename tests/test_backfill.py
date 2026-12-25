@@ -103,6 +103,14 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(heartbeat_watch.evaluate(beat, at(13), None)[0], "ALERT_NOT_STARTED")
         self.assertEqual(heartbeat_watch.evaluate(beat, at(23), None)[0], "OK_WINDOW_ENDED")
 
+    def test_an_empty_result_file_is_read_again(self):
+        raw = raw_fetch.raw_path(self.root, DAY, "SANLIURFA", "sonuc")
+        self.go(results=False)
+        raw.write_bytes(b"")
+        report, added = self.go()
+        self.assertGreater(added, 0)
+        self.assertEqual(report["days"][DAY.isoformat()]["missing_results"], [])
+
     def test_missing_market_prices_are_reported_never_written(self):
         report, _ = self.go()
         x = report["days"][DAY.isoformat()]

@@ -38,6 +38,8 @@ def fetch_day(base: str, root: Path, day: date) -> list[dict]:
                 if status == 404:
                     continue
                 run_loop.require_http_ok(status, "daily-csv")
+                if not body.strip():
+                    continue
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(body)
                 log.append({"day": day.isoformat(), "track": track, "kind": kind, "source_url": url, "bytes": len(body),
