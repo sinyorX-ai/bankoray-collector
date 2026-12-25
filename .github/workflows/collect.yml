@@ -68,22 +68,6 @@ jobs:
           persist-credentials: true
           fetch-depth: 0
 
-      - name: Close the gaps of past days
-        if: steps.token.outputs.ready == 'true'
-        continue-on-error: true
-        timeout-minutes: 20
-        env:
-          PROGRAM_CSV_BASE_URL: ${{ vars.PROGRAM_CSV_BASE_URL }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-        run: |
-          python -X utf8 collector/backfill.py --data-dir data --notify
-          cd data
-          git add ham durum
-          for year in 20[0-9][0-9]; do git add "$year"; done
-          git diff --cached --quiet && exit 0
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "collector: close past gaps"
-          git pull -q --rebase origin main && git push origin HEAD:main
-
       - name: Run collector loop and periodic push
         if: steps.token.outputs.ready == 'true'
         env:

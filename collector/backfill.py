@@ -172,8 +172,10 @@ def main() -> int:
     for line in report["new"]:
         print("ALARM", line)
     topic = os.environ.get("NTFY_TOPIC", "").strip()
-    if report["new"] and args.notify and topic:
-        live_analysis.ntfy_publish(topic, "BANKORAY veri eksiği\n" + "\n".join(report["new"][:12]))
+    # Old gaps go to the status file only; a phone message is for what happened in the last three days.
+    fresh = [line for line in report["new"] if line[:10] >= (now.date() - timedelta(days=3)).isoformat()]
+    if fresh and args.notify and topic:
+        live_analysis.ntfy_publish(topic, "BANKORAY veri eksiği\n" + "\n".join(fresh[:12]))
         print("NTFY result=SENT")
     return 0
 
