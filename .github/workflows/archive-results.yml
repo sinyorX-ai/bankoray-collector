@@ -1,0 +1,52 @@
+name: archive-results
+
+# Research only, started by hand. Writes to the data repository's arsiv/odeme branch, never to main.
+on:
+  workflow_dispatch:
+    inputs:
+      year:
+        description: "2024 or 2025"
+        required: true
+      limit:
+        description: "0 = all"
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-results
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: sinyorX-ai/bankoray-data
+          ref: arsiv/odeme
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          persist-credentials: true
+      - name: Read past result files
+        env:
+          PROGRAM_CSV_BASE_URL: ${{ vars.PROGRAM_CSV_BASE_URL }}
+          YEAR: ${{ inputs.year }}
+          LIMIT: ${{ inputs.limit }}
+        run: python -X utf8 collector/archive_results.py --data-dir data --year "$YEAR" --limit "$LIMIT"
+      - name: Save
+        if: always()
+        run: |
+          cd data
+          git add odeme
+          git diff --cached --quiet && exit 0
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "archive: past result files"
+          git push origin HEAD:arsiv/odeme
